@@ -32,6 +32,10 @@
 /* Custom monitor commands (uart_scan, uart_send) are in platform.c */
 #define PLATFORM_HAS_CUSTOM_COMMANDS
 
+/* "monitor wifi [SSID,password]" shows or changes the WiFi settings, see wifi.c */
+#define PLATFORM_HAS_WIFI
+const char *platform_wifi_state(int argc, const char **argv);
+
 /* SWO is received with a UART (NRZ encoding), see swo_uart.c */
 #define PLATFORM_HAS_SWO
 #define SWO_ENCODING 2

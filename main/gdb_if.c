@@ -28,10 +28,11 @@
 #include "platform.h"
 #include "gdb_if.h"
 
+#include "sdkconfig.h"
 #include "esp_log.h"
 #include "lwip/sockets.h"
 
-#define GDB_TCP_PORT 2345U
+#define GDB_TCP_PORT CONFIG_BMP_GDB_PORT
 
 static const char *TAG = "gdb_if";
 
@@ -78,7 +79,7 @@ int gdb_if_init(void)
 		return -1;
 	}
 
-	ESP_LOGI(TAG, "Listening on TCP port %u", GDB_TCP_PORT);
+	ESP_LOGI(TAG, "Listening on TCP port %d", GDB_TCP_PORT);
 	gdb_if_serv = sock;
 	return 0;
 }

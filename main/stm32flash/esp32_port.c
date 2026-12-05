@@ -19,7 +19,6 @@ static port_err_t esp_open(struct stm_port_interface *port,
 			   struct port_options *ops)
 {
 
-	  unsigned char* data;
 
   if (driver_initiated==1) {
 	return PORT_ERR_OK;
@@ -35,10 +34,18 @@ static port_err_t esp_open(struct stm_port_interface *port,
       .rx_flow_ctrl_thresh = 122,             //flow control threshold
   };
   ESP_LOGI(TAG, "Setting UART configuration number %d...", uart_num);
-  ESP_ERROR_CHECK( uart_param_config(uart_num, &uart_config));
-
-  ESP_ERROR_CHECK( uart_set_pin(uart_num, SWO_DUMMY_TX_PIN, SWO_PIN, -1, -1));
-  ESP_ERROR_CHECK( uart_driver_install(uart_num, 512 * 2, 512 * 2, 10,  &uart_queue,0));
+  /* The UART bridge or SWO may be using this UART */
+  if (uart_is_driver_installed(uart_num)) {
+    ESP_LOGW(TAG, "UART%d is in use (UART bridge client or SWO)", uart_num);
+    return PORT_ERR_UNKNOWN;
+  }
+  if (uart_driver_install(uart_num, 512 * 2, 512 * 2, 10,  &uart_queue,0) != ESP_OK)
+    return PORT_ERR_UNKNOWN;
+  if (uart_param_config(uart_num, &uart_config) != ESP_OK ||
+      uart_set_pin(uart_num, SWO_DUMMY_TX_PIN, SWO_PIN, -1, -1) != ESP_OK) {
+    uart_driver_delete(uart_num);
+    return PORT_ERR_UNKNOWN;
+  }
 
   ESP_LOGI(TAG,"ESP32 stm_probe pin %d baudrate %d\n",SWO_PIN,port_baudrate);
 

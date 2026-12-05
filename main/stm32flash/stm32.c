@@ -19,6 +19,7 @@
 */
 
 #include <stdio.h>
+#include <inttypes.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -451,7 +452,7 @@ stm32_t *stm32_init(struct stm_port_interface *port, const char init)
 	stm32_t *stm;
 	int i, new_cmds;
 
-	stm      = calloc(sizeof(stm32_t), 1);
+	stm      = calloc(1, sizeof(stm32_t));
 	stm->cmd = malloc(sizeof(stm32_cmd_t));
 	memset(stm->cmd, STM32_CMD_ERR, sizeof(stm32_cmd_t));
 	stm->port = port;
@@ -1236,7 +1237,7 @@ stm32_err_t stm32_crc_wrapper(const stm32_t *stm, uint32_t address,
 		len = length > 256 ? 256 : length;
 		if (stm32_read_memory(stm, address, buf, len) != STM32_ERR_OK) {
 			fprintf(stderr,
-				"Failed to read memory at address 0x%08x, target write-protected?\n",
+				"Failed to read memory at address 0x%08" PRIx32 ", target write-protected?\n",
 				address);
 			return STM32_ERR_UNKNOWN;
 		}
@@ -1245,7 +1246,7 @@ stm32_err_t stm32_crc_wrapper(const stm32_t *stm, uint32_t address,
 		address += len;
 
 		fprintf(stderr,
-			"\rCRC address 0x%08x (%.2f%%) ",
+			"\rCRC address 0x%08" PRIx32 " (%.2f%%) ",
 			address,
 			(100.0f / (float)total_len) * (float)(address - start)
 		);
@@ -1270,8 +1271,10 @@ void scan_uart_boot_mode()
  {
 	//port_options ops;
 	port=set_stm_port();
-	printf("Set to %x %s",port,port->name);
-	int ret = port->open(port, NULL);
+	if (port->open(port, NULL) != PORT_ERR_OK) {
+		gdb_out("Could not open the UART, it may be in use by the UART bridge or SWO\n");
+		return;
+	}
 	stm = stm32_init(port, init_flag);
 	if (!stm)
 		goto close;
@@ -1282,10 +1285,10 @@ void scan_uart_boot_mode()
 		gdb_outf( "Option 2     : 0x%02x\n", stm->option2);
 	}
 	gdb_outf( "Device ID    : 0x%04x (%s)\n", stm->pid, stm->dev->name);
-	gdb_outf( "- RAM        : Up to %dKiB  (%db reserved by bootloader)\n", (stm->dev->ram_end - 0x20000000) / 1024, stm->dev->ram_start - 0x20000000);
-	gdb_outf( "- Flash      : Up to %dKiB (size first sector: %dx%d)\n", (stm->dev->fl_end - stm->dev->fl_start ) / 1024, stm->dev->fl_pps, stm->dev->fl_ps[0]);
-	gdb_outf( "- Option RAM : %db\n", stm->dev->opt_end - stm->dev->opt_start + 1);
-	gdb_outf( "- System RAM : %dKiB\n", (stm->dev->mem_end - stm->dev->mem_start) / 1024);
+	gdb_outf( "- RAM        : Up to %uKiB  (%ub reserved by bootloader)\n", (unsigned)((stm->dev->ram_end - 0x20000000) / 1024), (unsigned)(stm->dev->ram_start - 0x20000000));
+	gdb_outf( "- Flash      : Up to %uKiB (size first sector: %ux%u)\n", (unsigned)((stm->dev->fl_end - stm->dev->fl_start ) / 1024), (unsigned)stm->dev->fl_pps, (unsigned)stm->dev->fl_ps[0]);
+	gdb_outf( "- Option RAM : %ub\n", (unsigned)(stm->dev->opt_end - stm->dev->opt_start + 1));
+	gdb_outf( "- System RAM : %uKiB\n", (unsigned)((stm->dev->mem_end - stm->dev->mem_start) / 1024));
 
 
 	close:

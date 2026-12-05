@@ -1,17 +1,113 @@
-menu "Example Configuration"
+menu "Black Magic Probe"
+
+choice BMP_WIFI_MODE
+	prompt "WiFi mode"
+	default BMP_WIFI_MODE_STA
+	help
+		Station mode joins an existing network. If it cannot connect, the
+		probe scans for networks and asks on the serial console which
+		network and password to use. Working settings are saved to flash.
+
+		Access point mode creates its own network, the probe is then
+		at 192.168.4.1.
+
+	config BMP_WIFI_MODE_STA
+		bool "Station (join a network)"
+	config BMP_WIFI_MODE_AP
+		bool "Access point"
+endchoice
+
+if BMP_WIFI_MODE_STA
 
 config WIFI_SSID
-    string "WiFi SSID"
-	default "myssid"
+	string "Default WiFi SSID"
+	default ""
 	help
-		SSID (network name) for the example to connect to.
+		Network to try when nothing has been saved to flash yet.
+		Leave empty to be asked on the serial console at first boot.
 
 config WIFI_PASSWORD
-    string "WiFi Password"
-	default "myssid"
+	string "Default WiFi password"
+	default ""
 	help
-		WiFi password (WPA or WPA2) for the example to use.
+		Password for the default network. Empty for an open network.
 
-		Can be left blank if the network has no security set.
+config BMP_WIFI_MAX_RETRY
+	int "Connection attempts before giving up"
+	range 1 100
+	default 5
+	help
+		How many times to try to (re)connect before scanning for networks
+		and asking for new settings on the serial console.
+
+config BMP_WIFI_PROMPT_TIMEOUT
+	int "Seconds to wait for console input"
+	range 0 3600
+	default 60
+	help
+		When saved settings exist and nobody answers on the serial console
+		within this time, the saved settings are tried again. This lets a
+		probe without a console reconnect once its network is back.
+		0 waits forever.
+
+endif
+
+if BMP_WIFI_MODE_AP
+
+config BMP_AP_SSID
+	string "Access point SSID"
+	default "blackmagic"
+
+config BMP_AP_PASSWORD
+	string "Access point password"
+	default "sesam1234"
+	help
+		At least 8 characters for WPA2. Empty for an open network.
+
+config BMP_AP_CHANNEL
+	int "Access point channel"
+	range 1 13
+	default 7
+
+endif
+
+config BMP_GDB_PORT
+	int "GDB server TCP port"
+	range 1 65535
+	default 2345
+
+config BMP_UART_BRIDGE
+	bool "UART to TCP bridge"
+	default y
+	help
+		Starts a TCP server that passes data straight through to and from
+		a UART, e.g. the target's serial console: nc <probe-ip> 2346
+
+		On chips with only two UARTs (ESP32-C3) the bridge shares UART1
+		with SWO and uart_scan; the UART is taken when a client connects
+		and released when it disconnects.
+
+if BMP_UART_BRIDGE
+
+config BMP_UART_BRIDGE_PORT
+	int "UART bridge TCP port"
+	range 1 65535
+	default 2346
+
+config BMP_UART_BRIDGE_BAUD
+	int "UART bridge baud rate"
+	default 115200
+
+config BMP_UART_BRIDGE_TX_PIN
+	int "UART bridge TX GPIO (to target RX)"
+	default 0 if IDF_TARGET_ESP32C3
+	default 17
+
+config BMP_UART_BRIDGE_RX_PIN
+	int "UART bridge RX GPIO (from target TX)"
+	default 1 if IDF_TARGET_ESP32C3
+	default 18
+
+endif
 
 endmenu

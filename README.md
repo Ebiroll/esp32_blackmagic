@@ -58,11 +58,79 @@ Here you can change settings,
 Component config → ESP System Settings ,  Initialize Task Watchdog Timer on startup
 Dsiable the watchdog or find a way to prevent it from triggereing.
 
+# Building
+
+With ESP-IDF 5.5 (see https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/get-started/)
+```
+idf.py set-target esp32c3     # or esp32s3
+idf.py menuconfig             # optional, "Black Magic Probe" menu
+idf.py build flash monitor
+```
+or with PlatformIO, `pio run -e esp32-c3-devkitm-1 -t upload`.
+
+Every push builds the firmware with GitHub Actions (`.github/workflows/build.yml`).
+The firmware is attached to the run as artifacts (`firmware-esp32c3`, `firmware-esp32s3`,
+`firmware-platformio-esp32c3`). Pushing a tag starting with `v` also publishes the files
+as a GitHub release. The `-merged.bin` file is a complete image:
+```
+esptool.py --chip esp32c3 write_flash 0x0 blackmagic-esp32c3-merged.bin
+```
+
+# WiFi setup
+
+By default the probe joins an existing network (station mode). On first boot, or when the
+saved network can't be reached (5 attempts), it scans and asks on its serial console:
+```
+Could not connect to WiFi "OldNetwork"
+
+Scanning for WiFi networks...
+
+  #  RSSI  Ch  Security   SSID
+  1   -42   6  WPA2       HomeNet
+  2   -71  11  WPA2/WPA3  Neighbour
+
+Enter a network number or an SSID, or nothing to scan again.
+The saved network is tried again after 60 s without input: 1
+Password for "HomeNet" (nothing for an open network): ********
+```
+Use `idf.py monitor` or `pio device monitor` (115200 baud) to answer. Settings that work are
+saved to flash and used until they fail again. Without an answer the saved network is retried,
+so a probe without a console reconnects by itself when its network comes back.
+
+From GDB, `monitor wifi` shows the connection and `monitor wifi SSID,password` switches to
+another network (saved if it works).
+
+In menuconfig, "Black Magic Probe" has default network settings, the number of attempts and
+the prompt timeout. It can also switch the probe to access point mode (the old behaviour:
+network `blackmagic`, password `sesam1234`, probe at 192.168.4.1).
+
+# UART bridge
+
+When WiFi is up, a TCP server on port 2346 passes data straight through to and from a UART at
+115200 baud, e.g. the target's serial console:
+```
+nc <probe-ip> 2346
+```
+| chip     | UART  | TX (to target RX) | RX (from target TX) |
+|----------|-------|-------------------|---------------------|
+| ESP32-C3 | UART1 | GPIO0             | GPIO1               |
+| ESP32-S3 | UART2 | GPIO17            | GPIO18              |
+
+Port, baud rate and pins are in menuconfig. The ESP32-C3 has only two UARTs, so the bridge
+shares UART1 with SWO and `uart_scan`: it takes the UART while a client is connected. If SWO
+or `uart_scan` is using it, the client gets a "UART is in use" message.
+
+The probe prints its addresses when it is ready:
+```
+I (3456) blackmagic: GDB: target extended-remote 192.168.1.117:2345
+I (3456) blackmagic: UART: nc 192.168.1.117 2346
+```
+
 # Using this as  
 You can use this software as one click debug, for a platform io project
 
 debug_tool = blackmagic
-debug_port = 192.168.4.1:2345
+debug_port = 192.168.4.1:2345   (the probe's address, 192.168.4.1 in access point mode)
 
 Example config 
 ```
@@ -84,23 +152,6 @@ framework =  stm32cube
 debug_tool = blackmagic
 debug_port = 192.168.4.1:2345
 ```
-# Up to date BMP
-This repository is not updated with latest changes in BMP
-This other repository contains the latest version of BMP source https://github.com/Ebiroll/blackmagic
-
-In order to build this repository in linux, do.
-```
-      > . ~/esp/esp-idf/setup.sh
-      > cd src/platforms/esp32
-      #Check the platform.h files amd make sure that the pins are OK.
-      # check main.c for password and SSID of your wifi
-      #Run build script.
-      > build-esp32.sh
-      #Upload the
-```
-However espressif might have changed this behaviour and it is might not be possible to build now.
-You must also pull the changes from upstream repo.
-
 
 # Status
 

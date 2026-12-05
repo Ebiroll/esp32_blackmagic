@@ -84,9 +84,21 @@ void swo_init(const swo_coding_e swo_mode, const uint32_t baudrate, const uint32
 		.flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
 		.rx_flow_ctrl_thresh = 122,
 	};
-	ESP_ERROR_CHECK(uart_driver_install(SWO_UART, 1024, 0, 0, NULL, 0));
-	ESP_ERROR_CHECK(uart_param_config(SWO_UART, &uart_config));
-	ESP_ERROR_CHECK(uart_set_pin(SWO_UART, SWO_DUMMY_TX_PIN, SWO_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+	/* On the ESP32-C3 the UART bridge uses the same UART while a client is connected */
+	if (uart_is_driver_installed(SWO_UART)) {
+		gdb_out("The SWO UART is in use (UART bridge client or uart_scan)\n");
+		return;
+	}
+	if (uart_driver_install(SWO_UART, 1024, 0, 0, NULL, 0) != ESP_OK) {
+		gdb_out("Could not install the SWO UART driver\n");
+		return;
+	}
+	if (uart_param_config(SWO_UART, &uart_config) != ESP_OK ||
+		uart_set_pin(SWO_UART, SWO_DUMMY_TX_PIN, SWO_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
+		uart_driver_delete(SWO_UART);
+		gdb_out("Could not configure the SWO UART\n");
+		return;
+	}
 
 	ESP_LOGI(TAG, "SWO on pin %d, baudrate %" PRIu32, SWO_PIN, baudrate);
 	swo_stop = false;
