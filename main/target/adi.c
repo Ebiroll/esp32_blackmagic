@@ -198,6 +198,13 @@ static const arm_coresight_component_s arm_component_lut[] = {
 		ARM_COMPONENT_STR("Cortex-A55 PMU", "(Performance Monitor Unit)")},
 	{0xd05, 0x15, 0x8a15, aa_cortexa_armv8, cidc_dc, ARM_COMPONENT_STR("Cortex-A55", "(Debug Unit)")},
 
+	/* Cortex-A76 (e.g. RK3588), same ARMv8.2-A debug architecture as the Cortex-A55 */
+	{0xd0b, 0x13, 0x4a13, aa_nosupport, cidc_dc, ARM_COMPONENT_STR("Cortex-A76 ETM", "(Embedded Trace)")},
+	{0xd0b, 0x14, 0x1a14, aa_cti_armv8, cidc_dc, ARM_COMPONENT_STR("Cortex-A76 CTI", "(Cross Trigger)")},
+	{0xd0b, 0x16, 0x2a16, aa_nosupport, cidc_unknown,
+		ARM_COMPONENT_STR("Cortex-A76 PMU", "(Performance Monitor Unit)")},
+	{0xd0b, 0x15, 0x8a15, aa_cortexa_armv8, cidc_dc, ARM_COMPONENT_STR("Cortex-A76", "(Debug Unit)")},
+
 	{0xfff, 0x00, 0, aa_end, cidc_unknown, ARM_COMPONENT_STR("end", "end")},
 };
 

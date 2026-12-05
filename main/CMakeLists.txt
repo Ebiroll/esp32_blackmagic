@@ -9,13 +9,14 @@ file(GLOB bmd_core_sources ${CMAKE_CURRENT_LIST_DIR}/*.c)
 file(GLOB bmd_target_sources ${CMAKE_CURRENT_LIST_DIR}/target/*.c)
 file(GLOB stm32flash_sources ${CMAKE_CURRENT_LIST_DIR}/stm32flash/*.c)
 
-# The generic TAP drivers are only for platforms without their own low-level
-# routines; we use the bit-banged jtagtap.c/swdptap.c. The Cortex-A ARMv8 and
-# CoreSight CTI support are only built into BMDA upstream (weak no-op probes
-# are used otherwise).
 # RTT needs a platform backend (rtt_if.h) which this port does not have yet.
 list(FILTER bmd_core_sources EXCLUDE REGEX "/rtt\\.c$")
-list(FILTER bmd_target_sources EXCLUDE REGEX "/(jtagtap_generic|swdptap_generic|cortexa_armv8|arm_coresight_cti)\\.c$")
+
+# The generic TAP drivers are only for platforms without their own low-level
+# routines; we use the bit-banged jtagtap.c/swdptap.c.
+# Unlike upstream probe firmware we also build the ARMv8-A (AArch64) support
+# (cortexa_armv8.c, arm_coresight_cti.c), which upstream only puts in BMDA.
+list(FILTER bmd_target_sources EXCLUDE REGEX "/(jtagtap_generic|swdptap_generic)\\.c$")
 
 idf_component_register(
 	SRCS ${bmd_core_sources} ${bmd_target_sources} ${stm32flash_sources}

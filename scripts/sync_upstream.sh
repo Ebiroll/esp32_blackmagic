@@ -9,8 +9,9 @@
 #
 # Files that are specific to the ESP32 port (main.c, platform.[ch], gdb_if.c,
 # swo_uart.c, usb.h, version.h, stm32flash/, CMakeLists.txt, ...) are never
-# touched. Upstream files are copied unmodified; ESP32 specific behaviour lives
-# in the platform files so future syncs stay a plain copy.
+# touched. Upstream files are copied unmodified, then the changes in
+# patches/*.patch are applied; ESP32 specific behaviour lives in the platform
+# files so future syncs stay a plain copy plus those patches.
 #
 # Usage: scripts/sync_upstream.sh /path/to/blackmagic [version]
 #
@@ -49,6 +50,17 @@ mkdir -p "$MAIN/target/flashstub"
 cp "$SRC"/target/*.c "$SRC"/target/*.h "$SRC"/target/HACKING.md "$MAIN/target/"
 cp "$SRC"/target/flashstub/* "$MAIN/target/flashstub/"
 rm -f "$MAIN/target/flashstub/meson.build"
+
+# Re-apply our changes to upstream files. When a patch no longer applies,
+# check whether upstream now has the change and delete the patch if so.
+for p in "$ROOT"/patches/*.patch; do
+	[ -e "$p" ] || continue
+	if ! git -C "$ROOT" apply --whitespace=nowarn "$p"; then
+		echo "Could not apply $(basename "$p"), see the comment above" >&2
+		exit 1
+	fi
+	echo "Applied $(basename "$p")"
+done
 
 # Record which upstream version the sources came from (used by version.h)
 VERSION=${2:-$(git -C "$UPSTREAM" describe --tags --always 2>/dev/null || echo unknown)}
