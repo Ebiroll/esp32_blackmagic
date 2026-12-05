@@ -48,13 +48,19 @@
 #define CORTEX_M7  0xc270U
 #define CORTEX_M23 0xd200U
 #define CORTEX_M33 0xd210U
+#define CORTEX_M55 0xd220U
 #define STAR_MC1   0x1320U
 
+/* Cortex-R CPU IDs */
+#define CORTEX_R4 0xc140U
+#define CORTEX_R5 0xc150U
+
 /* Cortex-A CPU IDs */
-#define CORTEX_A5 0xc050U
-#define CORTEX_A7 0xc070U
-#define CORTEX_A8 0xc080U
-#define CORTEX_A9 0xc090U
+#define CORTEX_A5  0xc050U
+#define CORTEX_A7  0xc070U
+#define CORTEX_A8  0xc080U
+#define CORTEX_A9  0xc090U
+#define CORTEX_A55 0xd050U
 
 /* Cortex general purpose register offsets */
 #define CORTEX_REG_SP      13U
@@ -65,15 +71,18 @@
 #define CORTEX_REG_MSP     17U
 #define CORTEX_REG_PSP     18U
 #define CORTEX_REG_SPECIAL 19U
+#define CORTEX_REG_FPCSR   49U
 
-#define CORTEX_CPUID_PARTNO_MASK   0xfff0U
+#define CORTEX_CPUID_PARTNO_MASK   0x0000fff0U
 #define CORTEX_CPUID_REVISION_MASK 0x00f00000U
-#define CORTEX_CPUID_PATCH_MASK    0xfU
+#define CORTEX_CPUID_PATCH_MASK    0x0000000fU
 
-#define CORTEX_FLOAT_REG_COUNT     33U
-#define CORTEX_DOUBLE_REG_COUNT    17U
-#define CORTEXM_GENERAL_REG_COUNT  20U
-#define CORTEXAR_GENERAL_REG_COUNT 17U
+#define CORTEX_FLOAT_REG_COUNT          33U
+#define CORTEX_DOUBLE_REG_COUNT         17U
+#define CORTEXM_GENERAL_REG_COUNT       20U /* General purpose register count for Cortex-M cores */
+#define CORTEXM_TRUSTZONE_REG_COUNT     4U  /* TrustZone register count for Cortex-M cores */
+#define CORTEXAR_GENERAL_REG_COUNT      17U /* General purpose register count for Cortex-A/R cores */
+#define CORTEXA_ARMV8_GENERAL_REG_COUNT 31U /* General purpose register count for Cortex-A/R cores in AArch64 mode */
 
 adiv5_access_port_s *cortex_ap(target_s *target);
 

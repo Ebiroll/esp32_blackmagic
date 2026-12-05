@@ -1,0 +1,4 @@
+# Black Magic Debug is built with -Os upstream, and with all debug targets
+# enabled the firmware no longer fits the default 1MB app partition.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

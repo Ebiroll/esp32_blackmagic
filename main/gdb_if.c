@@ -18,140 +18,169 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* This file implements a transparent channel over which the GDB Remote
- * Serial Debugging protocol is implemented.  This implementation for Linux
- * uses a TCP server on port 2000.
+/*
+ * This file implements a transparent channel over which the GDB Remote
+ * Serial Debugging protocol is implemented. On the ESP32 this is a TCP
+ * server, by default on port 2345.
  */
-#include <stdio.h>
-
-#ifndef WIN32
-#   include <sys/socket.h>
-#   include <netinet/in.h>
-//#   include <netinet/tcp.h>
-//#   include <sys/select.h>
-#else
-#   include <winsock2.h>
-#   include <windows.h>
-#   include <ws2tcpip.h>
-#endif
-
-#include <assert.h>
 
 #include "general.h"
+#include "platform.h"
 #include "gdb_if.h"
 
-extern target_s *cur_target;
+#include "esp_log.h"
+#include "lwip/sockets.h"
 
+#define GDB_TCP_PORT 2345U
 
-#define DEBUG_INFO(...) printf(__VA_ARGS__)
-//#define DEBUG_WARN(...)  PLATFORM_PRINTF(__VA_ARGS__)
-#define DEBUG(...)  printf(__VA_ARGS__)
+static const char *TAG = "gdb_if";
 
-static int gdb_if_serv, gdb_if_conn;
+static int gdb_if_serv = -1;
+static int gdb_if_conn = -1;
 
-void set_gdb_socket(int socket) 
+static char send_buffer[2048];
+static size_t send_buffer_used = 0;
+
+void set_gdb_socket(const int socket)
 {
-	gdb_if_conn=socket;
+	gdb_if_conn = socket;
 }
 
-void set_gdb_listen(int socket) 
+void set_gdb_listen(const int socket)
 {
-	gdb_if_serv=socket;
+	gdb_if_serv = socket;
 }
-
 
 int gdb_if_init(void)
 {
-#ifdef WIN32
-	WSADATA wsaData;
-	WSAStartup(MAKEWORD(2, 2), &wsaData);
-#endif
-	struct sockaddr_in addr;
-	int opt;
+	const int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (sock < 0) {
+		ESP_LOGE(TAG, "Unable to create socket: errno %d", errno);
+		return -1;
+	}
 
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(2000);
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	const int opt = 1;
+	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-	assert((gdb_if_serv = socket(PF_INET, SOCK_STREAM, 0)) != -1);
-	opt = 1;
-	assert(setsockopt(gdb_if_serv, SOL_SOCKET, SO_REUSEADDR, (void*)&opt, sizeof(opt)) != -1);
-	assert(setsockopt(gdb_if_serv, IPPROTO_TCP, TCP_NODELAY, (void*)&opt, sizeof(opt)) != -1);
+	struct sockaddr_in addr = {
+		.sin_family = AF_INET,
+		.sin_port = htons(GDB_TCP_PORT),
+		.sin_addr.s_addr = htonl(INADDR_ANY),
+	};
+	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		ESP_LOGE(TAG, "Unable to bind socket: errno %d", errno);
+		close(sock);
+		return -1;
+	}
+	if (listen(sock, 1) != 0) {
+		ESP_LOGE(TAG, "Unable to listen on socket: errno %d", errno);
+		close(sock);
+		return -1;
+	}
 
-	assert(bind(gdb_if_serv, (void*)&addr, sizeof(addr)) != -1);
-	assert(listen(gdb_if_serv, 1) != -1);
-
-	DEBUG_INFO("Listening on TCP:2345\n");
-
+	ESP_LOGI(TAG, "Listening on TCP port %u", GDB_TCP_PORT);
+	gdb_if_serv = sock;
 	return 0;
 }
 
-
-unsigned char gdb_if_getchar(void)
+static void gdb_if_accept(void)
 {
-	unsigned char ret;
-	int i = 0;
-
-	while(i <= 0) {
-		if(gdb_if_conn <= 0) {
-			gdb_if_conn = accept(gdb_if_serv, NULL, NULL);
-			DEBUG_INFO("Got connection again\n");
-			/*
-			int retries=5;
-
-			target_addr_t watch;
-	        target_halt_reason_e reason = target_halt_poll(cur_target, &watch);
-	        while (!reason && retries-->0) {
-                reason = target_halt_poll(cur_target, &watch);
-            }
-            gdb_poll_target();
-			*/
+	while (gdb_if_conn < 0) {
+		struct sockaddr_in remote;
+		socklen_t remote_len = sizeof(remote);
+		const int sock = accept(gdb_if_serv, (struct sockaddr *)&remote, &remote_len);
+		if (sock < 0) {
+			ESP_LOGE(TAG, "Unable to accept connection: errno %d", errno);
+			platform_delay(100);
+			continue;
 		}
-		i = recv(gdb_if_conn, (void*)&ret, 1, 0);
-		if(i <= 0) {
-			gdb_if_conn = -1;
-			DEBUG_INFO("Dropped broken connection\n");
-			// TODO!!! 
-			if (cur_target)
-				target_detach(cur_target);
-			/* Return '+' in case we were waiting for an ACK */
-			return '+';
-		}
+
+		/* Detect dead peers (e.g. WiFi dropped) and send small packets right away */
+		const int keep_alive = 1;
+		const int keep_idle = 5;
+		const int keep_interval = 10;
+		const int keep_count = 4;
+		const int no_delay = 1;
+		setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keep_alive, sizeof(int));
+		setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(int));
+		setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keep_interval, sizeof(int));
+		setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keep_count, sizeof(int));
+		setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(int));
+
+		char addr_str[16];
+		inet_ntoa_r(remote.sin_addr, addr_str, sizeof(addr_str));
+		ESP_LOGI(TAG, "Accepted GDB connection from %s", addr_str);
+		gdb_if_conn = sock;
 	}
-	return ret;
 }
 
-unsigned char gdb_if_getchar_to(uint32_t timeout)
+static void gdb_if_disconnect(void)
 {
+	ESP_LOGI(TAG, "GDB connection closed");
+	close(gdb_if_conn);
+	gdb_if_conn = -1;
+	send_buffer_used = 0;
+}
+
+char gdb_if_getchar(void)
+{
+	if (gdb_if_conn < 0)
+		gdb_if_accept();
+
+	char value = '\0';
+	const ssize_t result = recv(gdb_if_conn, &value, 1, 0);
+	if (result <= 0) {
+		gdb_if_disconnect();
+		/* EOT tells the GDB server the connection went away, so it detaches from the target */
+		return '\x04';
+	}
+	return value;
+}
+
+char gdb_if_getchar_to(const uint32_t timeout)
+{
+	if (gdb_if_conn < 0)
+		return -1;
+
 	fd_set fds;
-	struct timeval tv;
-
-	if(gdb_if_conn == -1) return -1;
-
-	tv.tv_sec = timeout / 1000;
-	tv.tv_usec = (timeout % 1000) * 1000;
-
 	FD_ZERO(&fds);
 	FD_SET(gdb_if_conn, &fds);
 
-	if(select(gdb_if_conn+1, &fds, NULL, NULL, &tv) > 0)
+	struct timeval tv = {
+		.tv_sec = timeout / 1000U,
+		.tv_usec = (timeout % 1000U) * 1000U,
+	};
+
+	if (select(gdb_if_conn + 1, &fds, NULL, NULL, &tv) > 0)
 		return gdb_if_getchar();
 
-	return 0;
+	return -1;
 }
 
-static uint8_t buf[2048];
-static int bufsize = 0;
-
-void gdb_if_putchar(char c, int flush)
+void gdb_if_flush(const bool force)
 {
-	if (gdb_if_conn > 0) {
-		buf[bufsize++] = c;
-		if (flush || (bufsize == sizeof(buf))) {
-			buf[bufsize]=0;
-			//printf("%s\n",buf);
-			send(gdb_if_conn, buf, bufsize, 0);
-			bufsize = 0;
+	(void)force;
+	if (gdb_if_conn < 0 || send_buffer_used == 0)
+		return;
+
+	size_t sent = 0;
+	while (sent < send_buffer_used) {
+		const ssize_t result = send(gdb_if_conn, send_buffer + sent, send_buffer_used - sent, 0);
+		if (result <= 0) {
+			gdb_if_disconnect();
+			return;
 		}
+		sent += (size_t)result;
 	}
+	send_buffer_used = 0;
+}
+
+void gdb_if_putchar(const char c, const bool flush)
+{
+	if (gdb_if_conn < 0)
+		return;
+
+	send_buffer[send_buffer_used++] = c;
+	if (flush || send_buffer_used == sizeof(send_buffer))
+		gdb_if_flush(flush);
 }

@@ -37,10 +37,10 @@ static port_err_t esp_open(struct stm_port_interface *port,
   ESP_LOGI(TAG, "Setting UART configuration number %d...", uart_num);
   ESP_ERROR_CHECK( uart_param_config(uart_num, &uart_config));
 
-  ESP_ERROR_CHECK( uart_set_pin(uart_num, TRACESWO_DUMMY_TX, TRACESWO_PIN, -1, -1));
+  ESP_ERROR_CHECK( uart_set_pin(uart_num, SWO_DUMMY_TX_PIN, SWO_PIN, -1, -1));
   ESP_ERROR_CHECK( uart_driver_install(uart_num, 512 * 2, 512 * 2, 10,  &uart_queue,0));
 
-  ESP_LOGI(TAG,"ESP32 stm_probe pin %d baudrate %d\n",TRACESWO_PIN,port_baudrate);
+  ESP_LOGI(TAG,"ESP32 stm_probe pin %d baudrate %d\n",SWO_PIN,port_baudrate);
 
   driver_initiated=1;
   return PORT_ERR_OK;

@@ -1,8 +1,10 @@
 /*
  * This file is part of the Black Magic Debug project.
  *
- * Copyright (C) 2015  Black Sphere Technologies Ltd.
+ * Copyright (C) 2015 Black Sphere Technologies Ltd.
+ * Copyright (C) 2022-2026 1BitSquared <info@1bitsquared.com>
  * Written by Gareth McMullin <gareth@blacksphere.co.nz>
+ * Modified by Rachel Mant <git@dragonmux.network>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -95,26 +97,28 @@
 /* 8 byte phrases need to be written to the k64 flash */
 #define K64_WRITE_LEN 8U
 
-static bool kinetis_cmd_unsafe(target_s *t, int argc, const char **argv);
+/* Target registers */
+#define MK20DX256_FLASH_BASE       0x00000000U
+#define MK20DX256_FLASH_SIZE       0x00040000U
+#define MK20DX256_FLASH_BLK_SIZE   0x00000800U
+#define MK20DX256_FLEXNVM_BASE     0x10000000U
+#define MK20DX256_FLEXNVM_SIZE     0x00008000U
+#define MK20DX256_FLEXNVM_BLK_SIZE 0x00000400U
+#define MK20DX256_SRAM_L_BASE      0x1fff8000U
+#define MK20DX256_SRAM_L_SIZE      0x00008000U
+#define MK20DX256_SRAM_H_BASE      0x20000000U
+#define MK20DX256_SRAM_H_SIZE      0x00008000U
 
-const command_s kinetis_cmd_list[] = {
+static bool kinetis_cmd_unsafe(target_s *target, int argc, const char **argv);
+
+static const command_s kinetis_cmd_list[] = {
 	{"unsafe", kinetis_cmd_unsafe, "Allow programming security byte (enable|disable)"},
 	{NULL, NULL, NULL},
 };
 
-static bool kinetis_cmd_unsafe(target_s *t, int argc, const char **argv)
-{
-	if (argc == 1) {
-		tc_printf(t, "Allow programming security byte: %s\n", t->unsafe_enabled ? "enabled" : "disabled");
-	} else {
-		parse_enable_or_disable(argv[1], &t->unsafe_enabled);
-	}
-	return true;
-}
-
-static bool kinetis_flash_cmd_erase(target_flash_s *f, target_addr_t addr, size_t len);
-static bool kinetis_flash_cmd_write(target_flash_s *f, target_addr_t dest, const void *src, size_t len);
-static bool kinetis_flash_done(target_flash_s *f);
+static bool kinetis_flash_cmd_erase(target_flash_s *flash, target_addr_t addr, size_t len);
+static bool kinetis_flash_cmd_write(target_flash_s *flash, target_addr_t dest, const void *src, size_t len);
+static bool kinetis_flash_done(target_flash_s *flash);
 
 typedef struct kinetis_flash {
 	target_flash_s f;
@@ -122,7 +126,7 @@ typedef struct kinetis_flash {
 } kinetis_flash_s;
 
 static void kinetis_add_flash(
-	target_s *const t, const uint32_t addr, const size_t length, const size_t erasesize, const size_t write_len)
+	target_s *const target, const uint32_t addr, const size_t length, const size_t erasesize, const size_t write_len)
 {
 	kinetis_flash_s *kf = calloc(1, sizeof(*kf));
 	if (!kf) { /* calloc failed: heap exhaustion */
@@ -130,53 +134,53 @@ static void kinetis_add_flash(
 		return;
 	}
 
-	target_flash_s *f = &kf->f;
-	f->start = addr;
-	f->length = length;
-	f->blocksize = erasesize;
-	f->erase = kinetis_flash_cmd_erase;
-	f->write = kinetis_flash_cmd_write;
-	f->done = kinetis_flash_done;
-	f->erased = 0xff;
+	target_flash_s *flash = &kf->f;
+	flash->start = addr;
+	flash->length = length;
+	flash->blocksize = erasesize;
+	flash->erase = kinetis_flash_cmd_erase;
+	flash->write = kinetis_flash_cmd_write;
+	flash->done = kinetis_flash_done;
+	flash->erased = 0xff;
 	kf->write_len = write_len;
-	target_add_flash(t, f);
+	target_add_flash(target, flash);
 }
 
-static void kl_s32k14_setup(
-	target_s *const t, const uint32_t sram_l, const uint32_t sram_h, const size_t flash_size, const size_t flexmem_size)
+static void kl_s32k14_setup(target_s *const target, const uint32_t sram_l, const uint32_t sram_h,
+	const size_t flash_size, const size_t flexmem_size)
 {
-	t->driver = "S32K14x";
-	target_add_ram(t, sram_l, 0x20000000U - sram_l);
-	target_add_ram(t, 0x20000000, sram_h);
+	target->driver = "S32K14x";
+	target_add_ram32(target, sram_l, 0x20000000U - sram_l);
+	target_add_ram32(target, 0x20000000, sram_h);
 
-	kinetis_add_flash(t, 0x00000000, flash_size, 0x1000, K64_WRITE_LEN);   /* P-Flash, 4 KB Sectors */
-	kinetis_add_flash(t, 0x10000000, flexmem_size, 0x1000, K64_WRITE_LEN); /* FlexNVM, 4 KB Sectors */
+	kinetis_add_flash(target, 0x00000000, flash_size, 0x1000, K64_WRITE_LEN);   /* P-Flash, 4 KB Sectors */
+	kinetis_add_flash(target, 0x10000000, flexmem_size, 0x1000, K64_WRITE_LEN); /* FlexNVM, 4 KB Sectors */
 }
 
-bool kinetis_probe(target_s *const t)
+bool kinetis_probe(target_s *const target)
 {
-	uint32_t sdid = target_mem_read32(t, SIM_SDID);
-	uint32_t fcfg1 = target_mem_read32(t, SIM_FCFG1);
+	uint32_t sdid = target_mem32_read32(target, SIM_SDID);
+	uint32_t fcfg1 = target_mem32_read32(target, SIM_FCFG1);
 
 	switch (sdid >> 20U) {
 	case 0x161U:
 		/* sram memory size */
 		switch ((sdid >> 16U) & 0x0fU) {
 		case 0x03U: /* 4 KB */
-			target_add_ram(t, 0x1ffffc00, 0x0400);
-			target_add_ram(t, 0x20000000, 0x0c00);
+			target_add_ram32(target, 0x1ffffc00, 0x0400);
+			target_add_ram32(target, 0x20000000, 0x0c00);
 			break;
 		case 0x04U: /* 8 KB */
-			target_add_ram(t, 0x1ffff800, 0x0800);
-			target_add_ram(t, 0x20000000, 0x1800);
+			target_add_ram32(target, 0x1ffff800, 0x0800);
+			target_add_ram32(target, 0x20000000, 0x1800);
 			break;
 		case 0x05U: /* 16 KB */
-			target_add_ram(t, 0x1ffff000, 0x1000);
-			target_add_ram(t, 0x20000000, 0x3000);
+			target_add_ram32(target, 0x1ffff000, 0x1000);
+			target_add_ram32(target, 0x20000000, 0x3000);
 			break;
 		case 0x06U: /* 32 KB */
-			target_add_ram(t, 0x1fffe000, 0x2000);
-			target_add_ram(t, 0x20000000, 0x6000);
+			target_add_ram32(target, 0x1fffe000, 0x2000);
+			target_add_ram32(target, 0x20000000, 0x6000);
 			break;
 		default:
 			return false;
@@ -186,23 +190,23 @@ bool kinetis_probe(target_s *const t)
 		/* Flash memory size */
 		switch ((fcfg1 >> 24U) & 0x0fU) {
 		case 0x03U: /* 32 KB */
-			t->driver = "KL16Z32Vxxx";
-			kinetis_add_flash(t, 0x00000000, 0x08000, 0x400, KL_WRITE_LEN);
+			target->driver = "KL16Z32Vxxx";
+			kinetis_add_flash(target, 0x00000000, 0x08000, 0x400, KL_WRITE_LEN);
 			break;
 
 		case 0x05U: /* 64 KB */
-			t->driver = "KL16Z64Vxxx";
-			kinetis_add_flash(t, 0x00000000, 0x10000, 0x400, KL_WRITE_LEN);
+			target->driver = "KL16Z64Vxxx";
+			kinetis_add_flash(target, 0x00000000, 0x10000, 0x400, KL_WRITE_LEN);
 			break;
 
 		case 0x07U: /* 128 KB */
-			t->driver = "KL16Z128Vxxx";
-			kinetis_add_flash(t, 0x00000000, 0x20000, 0x400, KL_WRITE_LEN);
+			target->driver = "KL16Z128Vxxx";
+			kinetis_add_flash(target, 0x00000000, 0x20000, 0x400, KL_WRITE_LEN);
 			break;
 
 		case 0x09U: /* 256 KB */
-			t->driver = "KL16Z256Vxxx";
-			kinetis_add_flash(t, 0x00000000, 0x40000, 0x400, KL_WRITE_LEN);
+			target->driver = "KL16Z256Vxxx";
+			kinetis_add_flash(target, 0x00000000, 0x40000, 0x400, KL_WRITE_LEN);
 			break;
 		default:
 			return false;
@@ -212,30 +216,30 @@ bool kinetis_probe(target_s *const t)
 		break;
 
 	case 0x251U:
-		t->driver = "KL25";
-		target_add_ram(t, 0x1ffff000, 0x1000);
-		target_add_ram(t, 0x20000000, 0x3000);
-		kinetis_add_flash(t, 0x00000000, 0x20000, 0x400, KL_WRITE_LEN);
+		target->driver = "KL25";
+		target_add_ram32(target, 0x1ffff000, 0x1000);
+		target_add_ram32(target, 0x20000000, 0x3000);
+		kinetis_add_flash(target, 0x00000000, 0x20000, 0x400, KL_WRITE_LEN);
 		break;
 	case 0x231U:
-		t->driver = "KL27x128"; // MKL27 >=128kb
-		target_add_ram(t, 0x1fffe000, 0x2000);
-		target_add_ram(t, 0x20000000, 0x6000);
-		kinetis_add_flash(t, 0x00000000, 0x40000, 0x400, KL_WRITE_LEN);
+		target->driver = "KL27x128"; // MKL27 >=128kb
+		target_add_ram32(target, 0x1fffe000, 0x2000);
+		target_add_ram32(target, 0x20000000, 0x6000);
+		kinetis_add_flash(target, 0x00000000, 0x40000, 0x400, KL_WRITE_LEN);
 		break;
 	case 0x271U:
 		switch ((sdid >> 16U) & 0x0f) {
 		case 4:
-			t->driver = "KL27x32";
-			target_add_ram(t, 0x1ffff800, 0x0800);
-			target_add_ram(t, 0x20000000, 0x1800);
-			kinetis_add_flash(t, 0x00000000, 0x8000, 0x400, KL_WRITE_LEN);
+			target->driver = "KL27x32";
+			target_add_ram32(target, 0x1ffff800, 0x0800);
+			target_add_ram32(target, 0x20000000, 0x1800);
+			kinetis_add_flash(target, 0x00000000, 0x8000, 0x400, KL_WRITE_LEN);
 			break;
 		case 5:
-			t->driver = "KL27x64";
-			target_add_ram(t, 0x1ffff000, 0x1000);
-			target_add_ram(t, 0x20000000, 0x3000);
-			kinetis_add_flash(t, 0x00000000, 0x10000, 0x400, KL_WRITE_LEN);
+			target->driver = "KL27x64";
+			target_add_ram32(target, 0x1ffff000, 0x1000);
+			target_add_ram32(target, 0x20000000, 0x3000);
+			kinetis_add_flash(target, 0x00000000, 0x10000, 0x400, KL_WRITE_LEN);
 			break;
 		default:
 			return false;
@@ -244,39 +248,39 @@ bool kinetis_probe(target_s *const t)
 	case 0x021U: /* KL02 family */
 		switch ((sdid >> 16U) & 0x0fU) {
 		case 3U:
-			t->driver = "KL02x32";
-			target_add_ram(t, 0x1ffffc00, 0x400);
-			target_add_ram(t, 0x20000000, 0xc00);
-			kinetis_add_flash(t, 0x00000000, 0x7fff, 0x400, KL_WRITE_LEN);
+			target->driver = "KL02x32";
+			target_add_ram32(target, 0x1ffffc00, 0x400);
+			target_add_ram32(target, 0x20000000, 0xc00);
+			kinetis_add_flash(target, 0x00000000, 0x7fff, 0x400, KL_WRITE_LEN);
 			break;
 		case 2U:
-			t->driver = "KL02x16";
-			target_add_ram(t, 0x1ffffe00, 0x200);
-			target_add_ram(t, 0x20000000, 0x600);
-			kinetis_add_flash(t, 0x00000000, 0x3fff, 0x400, KL_WRITE_LEN);
+			target->driver = "KL02x16";
+			target_add_ram32(target, 0x1ffffe00, 0x200);
+			target_add_ram32(target, 0x20000000, 0x600);
+			kinetis_add_flash(target, 0x00000000, 0x3fff, 0x400, KL_WRITE_LEN);
 			break;
 		case 1U:
-			t->driver = "KL02x8";
-			target_add_ram(t, 0x1fffff00, 0x100);
-			target_add_ram(t, 0x20000000, 0x300);
-			kinetis_add_flash(t, 0x00000000, 0x1fff, 0x400, KL_WRITE_LEN);
+			target->driver = "KL02x8";
+			target_add_ram32(target, 0x1fffff00, 0x100);
+			target_add_ram32(target, 0x20000000, 0x300);
+			kinetis_add_flash(target, 0x00000000, 0x1fff, 0x400, KL_WRITE_LEN);
 			break;
 		default:
 			return false;
 		}
 		break;
 	case 0x031U: /* KL03 family */
-		t->driver = "KL03";
-		target_add_ram(t, 0x1ffffe00, 0x200);
-		target_add_ram(t, 0x20000000, 0x600);
-		kinetis_add_flash(t, 0, 0x8000, 0x400, KL_WRITE_LEN);
+		target->driver = "KL03";
+		target_add_ram32(target, 0x1ffffe00, 0x200);
+		target_add_ram32(target, 0x20000000, 0x600);
+		kinetis_add_flash(target, 0, 0x8000, 0x400, KL_WRITE_LEN);
 		break;
 	case 0x220U: /* K22F family */
-		t->driver = "K22F";
-		target_add_ram(t, 0x1c000000, 0x4000000);
-		target_add_ram(t, 0x20000000, 0x100000);
-		kinetis_add_flash(t, 0, 0x40000, 0x800, KL_WRITE_LEN);
-		kinetis_add_flash(t, 0x40000, 0x40000, 0x800, KL_WRITE_LEN);
+		target->driver = "K22F";
+		target_add_ram32(target, 0x1c000000, 0x4000000);
+		target_add_ram32(target, 0x20000000, 0x100000);
+		kinetis_add_flash(target, 0, 0x40000, 0x800, KL_WRITE_LEN);
+		kinetis_add_flash(target, 0x40000, 0x40000, 0x800, KL_WRITE_LEN);
 		break;
 	case 0x620U: /* K64F family. */
 		/*
@@ -284,11 +288,11 @@ bool kinetis_probe(target_s *const t)
 		 * (KINETIS_1N83J) K64 and K24's will show up with the
 		 * subfamily nibble as 2
 		 */
-		t->driver = "K64";
-		target_add_ram(t, 0x1fff0000, 0x10000);
-		target_add_ram(t, 0x20000000, 0x30000);
-		kinetis_add_flash(t, 0, 0x80000, 0x1000, K64_WRITE_LEN);
-		kinetis_add_flash(t, 0x80000, 0x80000, 0x1000, K64_WRITE_LEN);
+		target->driver = "K64";
+		target_add_ram32(target, 0x1fff0000, 0x10000);
+		target_add_ram32(target, 0x20000000, 0x30000);
+		kinetis_add_flash(target, 0, 0x80000, 0x1000, K64_WRITE_LEN);
+		kinetis_add_flash(target, 0x80000, 0x80000, 0x1000, K64_WRITE_LEN);
 		break;
 	case 0x000U: /* Older K-series */
 		switch (sdid & 0xff0U) {
@@ -302,32 +306,47 @@ bool kinetis_probe(target_s *const t)
 			switch ((fcfg1 >> 24U) & 0x0fU) {
 			/* K12 Sub-Family Reference Manual, K12P80M50SF4RM, Rev. 4, February 2013 */
 			case 0x7U:
-				t->driver = "MK12DX128Vxx5";
-				target_add_ram(t, 0x1fffc000, 0x00004000);                         /* SRAM_L, 16 KB */
-				target_add_ram(t, 0x20000000, 0x00004000);                         /* SRAM_H, 16 KB */
-				kinetis_add_flash(t, 0x00000000, 0x00020000, 0x800, KL_WRITE_LEN); /* P-Flash, 128 KB, 2 KB Sectors */
-				kinetis_add_flash(t, 0x10000000, 0x00010000, 0x800, KL_WRITE_LEN); /* FlexNVM, 64 KB, 2 KB Sectors */
+				target->driver = "MK12DX128Vxx5";
+				target_add_ram32(target, 0x1fffc000, 0x00004000); /* SRAM_L, 16 KB */
+				target_add_ram32(target, 0x20000000, 0x00004000); /* SRAM_H, 16 KB */
+				kinetis_add_flash(
+					target, 0x00000000, 0x00020000, 0x800, KL_WRITE_LEN); /* P-Flash, 128 KB, 2 KB Sectors */
+				kinetis_add_flash(
+					target, 0x10000000, 0x00010000, 0x800, KL_WRITE_LEN); /* FlexNVM, 64 KB, 2 KB Sectors */
 				break;
 			case 0x9U:
-				t->driver = "MK12DX256Vxx5";
-				target_add_ram(t, 0x1fffc000, 0x00004000);                         /* SRAM_L, 16 KB */
-				target_add_ram(t, 0x20000000, 0x00004000);                         /* SRAM_H, 16 KB */
-				kinetis_add_flash(t, 0x00000000, 0x00040000, 0x800, KL_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
-				kinetis_add_flash(t, 0x10000000, 0x00010000, 0x800, KL_WRITE_LEN); /* FlexNVM, 64 KB, 2 KB Sectors */
+				target->driver = "MK12DX256Vxx5";
+				target_add_ram32(target, 0x1fffc000, 0x00004000); /* SRAM_L, 16 KB */
+				target_add_ram32(target, 0x20000000, 0x00004000); /* SRAM_H, 16 KB */
+				kinetis_add_flash(
+					target, 0x00000000, 0x00040000, 0x800, KL_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
+				kinetis_add_flash(
+					target, 0x10000000, 0x00010000, 0x800, KL_WRITE_LEN); /* FlexNVM, 64 KB, 2 KB Sectors */
 				break;
 			case 0xbU:
-				t->driver = "MK12DN512Vxx5";
-				target_add_ram(t, 0x1fff8000, 0x00008000);                         /* SRAM_L, 32 KB */
-				target_add_ram(t, 0x20000000, 0x00008000);                         /* SRAM_H, 32 KB */
-				kinetis_add_flash(t, 0x00000000, 0x00040000, 0x800, KL_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
-				kinetis_add_flash(t, 0x00040000, 0x00040000, 0x800, KL_WRITE_LEN); /* FlexNVM, 256 KB, 2 KB Sectors */
+				target->driver = "MK12DN512Vxx5";
+				target_add_ram32(target, 0x1fff8000, 0x00008000); /* SRAM_L, 32 KB */
+				target_add_ram32(target, 0x20000000, 0x00008000); /* SRAM_H, 32 KB */
+				kinetis_add_flash(
+					target, 0x00000000, 0x00040000, 0x800, KL_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
+				kinetis_add_flash(
+					target, 0x00040000, 0x00040000, 0x800, KL_WRITE_LEN); /* FlexNVM, 256 KB, 2 KB Sectors */
 				break;
 			default:
 				return false;
 			}
 			break;
 		case 0x010U: /* K20 Family, DIEID=0x0 */
+			return false;
 		case 0x090U: /* K20 Family, DIEID=0x1 */
+			target->driver = "MK20DX256";
+			target_add_ram32(target, MK20DX256_SRAM_L_BASE, MK20DX256_SRAM_L_SIZE); /* SRAM_L, 32 KB */
+			target_add_ram32(target, MK20DX256_SRAM_H_BASE, MK20DX256_SRAM_H_SIZE); /* SRAM_H, 32 KB */
+			kinetis_add_flash(target, MK20DX256_FLASH_BASE, MK20DX256_FLASH_SIZE, MK20DX256_FLASH_BLK_SIZE,
+				KL_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
+			kinetis_add_flash(target, MK20DX256_FLEXNVM_BASE, MK20DX256_FLEXNVM_SIZE, MK20DX256_FLEXNVM_BLK_SIZE,
+				KL_WRITE_LEN); /* FlexNVM, 32 KB, 1 KB Sectors */
+			break;
 		case 0x110U: /* K20 Family, DIEID=0x2 */
 		case 0x190U: /* K20 Family, DIEID=0x3 */
 		case 0x230U: /* K21 Family, DIEID=0x4 */
@@ -349,11 +368,11 @@ bool kinetis_probe(target_s *const t)
 		}
 		break;
 	case 0x118U: /* S32K118 */
-		t->driver = "S32K118";
-		target_add_ram(t, 0x1ffffc00, 0x00000400);                          /* SRAM_L, 1 KB */
-		target_add_ram(t, 0x20000000, 0x00005800);                          /* SRAM_H, 22 KB */
-		kinetis_add_flash(t, 0x00000000, 0x00040000, 0x800, K64_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
-		kinetis_add_flash(t, 0x10000000, 0x00008000, 0x800, K64_WRITE_LEN); /* FlexNVM, 32 KB, 2 KB Sectors */
+		target->driver = "S32K118";
+		target_add_ram32(target, 0x1ffffc00, 0x00000400);                        /* SRAM_L, 1 KB */
+		target_add_ram32(target, 0x20000000, 0x00005800);                        /* SRAM_H, 22 KB */
+		kinetis_add_flash(target, 0x00000000, 0x00040000, 0x800, K64_WRITE_LEN); /* P-Flash, 256 KB, 2 KB Sectors */
+		kinetis_add_flash(target, 0x10000000, 0x00008000, 0x800, K64_WRITE_LEN); /* FlexNVM, 32 KB, 2 KB Sectors */
 		break;
 	/* Gen1 S32K14X */
 	case 0x142U: /* S32K142 */
@@ -362,7 +381,7 @@ bool kinetis_probe(target_s *const t)
 		/* SRAM_H = 12KiB */
 		/* Flash = 256 KiB */
 		/* FlexNVM = 64 KiB */
-		kl_s32k14_setup(t, 0x1fffc000, 0x03000, 0x00040000, 0x10000);
+		kl_s32k14_setup(target, 0x1fffc000, 0x03000, 0x00040000, 0x10000);
 		break;
 	case 0x144U: /* S32K144 */
 	case 0x145U: /* S32K144W */
@@ -370,60 +389,60 @@ bool kinetis_probe(target_s *const t)
 		/* SRAM_H = 28KiB */
 		/* Flash = 512 KiB */
 		/* FlexNVM = 64 KiB */
-		kl_s32k14_setup(t, 0x1fff8000, 0x07000, 0x00080000, 0x10000);
+		kl_s32k14_setup(target, 0x1fff8000, 0x07000, 0x00080000, 0x10000);
 		break;
 	case 0x146U: /* S32K146 */
 		/* SRAM_L = 64KiB */
 		/* SRAM_H = 60KiB */
 		/* Flash = 1024 KiB */
 		/* FlexNVM = 64 KiB */
-		kl_s32k14_setup(t, 0x1fff0000, 0x0f000, 0x00100000, 0x10000);
+		kl_s32k14_setup(target, 0x1fff0000, 0x0f000, 0x00100000, 0x10000);
 		break;
 	case 0x148U: /* S32K148 */
 		/* SRAM_L = 128 KiB */
 		/* SRAM_H = 124 KiB */
 		/* Flash = 1536 KiB */
 		/* FlexNVM = 512 KiB */
-		kl_s32k14_setup(t, 0x1ffe0000, 0x1f000, 0x00180000, 0x80000);
+		kl_s32k14_setup(target, 0x1ffe0000, 0x1f000, 0x00180000, 0x80000);
 		break;
 	default:
 		return false;
 	}
-	t->unsafe_enabled = false;
-	target_add_commands(t, kinetis_cmd_list, t->driver);
+	target->unsafe_enabled = false;
+	target_add_commands(target, kinetis_cmd_list, target->driver);
 	return true;
 }
 
-static bool kinetis_fccob_cmd(target_s *t, uint8_t cmd, uint32_t addr, const uint32_t *data, int n_items)
+static bool kinetis_fccob_cmd(target_s *target, uint8_t cmd, uint32_t addr, const uint32_t *data, uint8_t n_items)
 {
 	uint8_t fstat;
 
 	/* Clear errors unconditionally, so we can start a new operation */
-	target_mem_write8(t, FTFx_FSTAT, (FTFx_FSTAT_ACCERR | FTFx_FSTAT_FPVIOL));
+	target_mem32_write8(target, FTFx_FSTAT, (FTFx_FSTAT_ACCERR | FTFx_FSTAT_FPVIOL));
 
 	/* Wait for CCIF to be high */
 	do {
-		fstat = target_mem_read8(t, FTFx_FSTAT);
+		fstat = target_mem32_read8(target, FTFx_FSTAT);
 	} while (!(fstat & FTFx_FSTAT_CCIF));
 
 	/* Write command to FCCOB */
 	addr &= 0x00ffffffU;
 	addr |= cmd << 24U;
-	target_mem_write32(t, FTFx_FCCOB0, addr);
+	target_mem32_write32(target, FTFx_FCCOB0, addr);
 	if (data && n_items) {
-		target_mem_write32(t, FTFx_FCCOB4, data[0]);
+		target_mem32_write32(target, FTFx_FCCOB4, data[0]);
 		if (n_items > 1)
-			target_mem_write32(t, FTFx_FCCOB8, data[1]);
+			target_mem32_write32(target, FTFx_FCCOB8, data[1]);
 		else
-			target_mem_write32(t, FTFx_FCCOB8, 0);
+			target_mem32_write32(target, FTFx_FCCOB8, 0);
 	}
 
 	/* Enable execution by clearing CCIF */
-	target_mem_write8(t, FTFx_FSTAT, FTFx_FSTAT_CCIF);
+	target_mem32_write8(target, FTFx_FSTAT, FTFx_FSTAT_CCIF);
 
 	/* Wait for execution to complete */
 	do {
-		fstat = target_mem_read8(t, FTFx_FSTAT);
+		fstat = target_mem32_read8(target, FTFx_FSTAT);
 		/* Check ACCERR and FPVIOL are zero in FSTAT */
 		if (fstat & (FTFx_FSTAT_ACCERR | FTFx_FSTAT_FPVIOL))
 			return false;
@@ -432,30 +451,24 @@ static bool kinetis_fccob_cmd(target_s *t, uint8_t cmd, uint32_t addr, const uin
 	return true;
 }
 
-static bool kinetis_flash_cmd_erase(target_flash_s *const f, target_addr_t addr, size_t len)
+static bool kinetis_flash_cmd_erase(target_flash_s *const flash, const target_addr_t addr, const size_t len)
 {
-	while (len) {
-		if (!kinetis_fccob_cmd(f->t, FTFx_CMD_ERASE_SECTOR, addr, NULL, 0))
-			return false;
-
-		/* Different targets have different flash erase sizes */
-		if (len > f->blocksize)
-			len -= f->blocksize;
-		else
-			len = 0;
-		addr += f->blocksize;
-	}
-	return true;
+	(void)len;
+	return kinetis_fccob_cmd(flash->t, FTFx_CMD_ERASE_SECTOR, addr, NULL, 0U);
 }
 
-static bool kinetis_flash_cmd_write(target_flash_s *f, target_addr_t dest, const void *src, size_t len)
+static bool kinetis_flash_cmd_write(
+	target_flash_s *flash, const target_addr_t dest, const void *const src, const size_t len)
 {
-	kinetis_flash_s *const kf = (kinetis_flash_s *)f;
+	kinetis_flash_s *const kf = (kinetis_flash_s *)flash;
+	const uint8_t *const data = (const uint8_t *)src;
 
 	/* Ensure we don't write something horrible over the security byte */
-	if (!f->t->unsafe_enabled && dest <= FLASH_SECURITY_BYTE_ADDRESS && dest + len > FLASH_SECURITY_BYTE_ADDRESS) {
-		((uint8_t *)src)[FLASH_SECURITY_BYTE_ADDRESS - dest] = FLASH_SECURITY_BYTE_UNSECURED;
-	}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-qual"
+	if (!flash->t->unsafe_enabled && dest <= FLASH_SECURITY_BYTE_ADDRESS && dest + len > FLASH_SECURITY_BYTE_ADDRESS)
+		((uint8_t *)data)[FLASH_SECURITY_BYTE_ADDRESS - dest] = FLASH_SECURITY_BYTE_UNSECURED;
+#pragma GCC diagnostic pop
 
 	/* Determine write command based on the alignment. */
 	uint8_t write_cmd;
@@ -464,29 +477,23 @@ static bool kinetis_flash_cmd_write(target_flash_s *f, target_addr_t dest, const
 	else
 		write_cmd = FTFx_CMD_PROGRAM_LONGWORD;
 
-	while (len) {
-		if (!kinetis_fccob_cmd(f->t, write_cmd, dest, src, kf->write_len >> 2U))
+	for (size_t offset = 0U; offset < len; offset += kf->write_len) {
+		if (!kinetis_fccob_cmd(
+				flash->t, write_cmd, dest + offset, (const uint32_t *)(data + offset), kf->write_len >> 2U))
 			return false;
-
-		if (len > kf->write_len)
-			len -= kf->write_len;
-		else
-			len = 0;
-		dest += kf->write_len;
-		src += kf->write_len;
 	}
 
 	return true;
 }
 
-static bool kinetis_flash_done(target_flash_s *const f)
+static bool kinetis_flash_done(target_flash_s *const flash)
 {
-	kinetis_flash_s *const kf = (kinetis_flash_s *)f;
+	kinetis_flash_s *const kf = (kinetis_flash_s *)flash;
 
-	if (f->t->unsafe_enabled)
+	if (flash->t->unsafe_enabled)
 		return true;
 
-	if (target_mem_read8(f->t, FLASH_SECURITY_BYTE_ADDRESS) == FLASH_SECURITY_BYTE_UNSECURED)
+	if (target_mem32_read8(flash->t, FLASH_SECURITY_BYTE_ADDRESS) == FLASH_SECURITY_BYTE_UNSECURED)
 		return true;
 
 	/*
@@ -494,16 +501,25 @@ static bool kinetis_flash_done(target_flash_s *const f)
 	 * vs 4 byte phrases).
 	 */
 	if (kf->write_len == K64_WRITE_LEN) {
-		uint32_t vals[2] = {target_mem_read32(f->t, FLASH_SECURITY_BYTE_ADDRESS - 4U),
-			target_mem_read32(f->t, FLASH_SECURITY_BYTE_ADDRESS)};
+		uint32_t vals[2] = {target_mem32_read32(flash->t, FLASH_SECURITY_BYTE_ADDRESS - 4U),
+			target_mem32_read32(flash->t, FLASH_SECURITY_BYTE_ADDRESS)};
 		vals[1] = (vals[1] & 0xffffff00U) | FLASH_SECURITY_BYTE_UNSECURED;
-		kinetis_fccob_cmd(f->t, FTFx_CMD_PROGRAM_PHRASE, FLASH_SECURITY_BYTE_ADDRESS - 4U, vals, 2);
+		kinetis_fccob_cmd(flash->t, FTFx_CMD_PROGRAM_PHRASE, FLASH_SECURITY_BYTE_ADDRESS - 4U, vals, 2U);
 	} else {
-		uint32_t val = target_mem_read32(f->t, FLASH_SECURITY_BYTE_ADDRESS);
+		uint32_t val = target_mem32_read32(flash->t, FLASH_SECURITY_BYTE_ADDRESS);
 		val = (val & 0xffffff00U) | FLASH_SECURITY_BYTE_UNSECURED;
-		kinetis_fccob_cmd(f->t, FTFx_CMD_PROGRAM_LONGWORD, FLASH_SECURITY_BYTE_ADDRESS, &val, 1);
+		kinetis_fccob_cmd(flash->t, FTFx_CMD_PROGRAM_LONGWORD, FLASH_SECURITY_BYTE_ADDRESS, &val, 1U);
 	}
 
+	return true;
+}
+
+static bool kinetis_cmd_unsafe(target_s *target, int argc, const char **argv)
+{
+	if (argc == 1)
+		tc_printf(target, "Allow programming security byte: %s\n", target->unsafe_enabled ? "enabled" : "disabled");
+	else
+		parse_enable_or_disable(argv[1], &target->unsafe_enabled);
 	return true;
 }
 
@@ -516,17 +532,17 @@ static bool kinetis_flash_done(target_flash_s *const f)
  * device.  This provides a fake target to allow a monitor command interface
  */
 
-static bool kinetis_mdm_mass_erase(target_s *t);
-static bool kinetis_mdm_cmd_ke04_mode(target_s *t, int argc, const char **argv);
+static bool kinetis_mdm_mass_erase(target_s *target, platform_timeout_s *print_progess);
+static bool kinetis_mdm_cmd_ke04_mode(target_s *target, int argc, const char **argv);
 
-const command_s kinetis_mdm_cmd_list[] = {
+static const command_s kinetis_mdm_cmd_list[] = {
 	{"ke04_mode", kinetis_mdm_cmd_ke04_mode, "Allow erase for KE04"},
 	{NULL, NULL, NULL},
 };
 
-target_halt_reason_e mdm_halt_poll(target_s *t, const target_addr_t *const watch)
+target_halt_reason_e mdm_halt_poll(target_s *target, const target_addr_t *const watch)
 {
-	(void)t;
+	(void)target;
 	(void)watch;
 	return TARGET_HALT_REQUEST;
 }
@@ -541,81 +557,80 @@ bool kinetis_mdm_probe(adiv5_access_port_s *ap)
 		return false;
 	}
 
-	target_s *t = target_new();
-	if (!t) {
+	target_s *target = target_new();
+	if (!target) {
 		return false;
 	}
 
-	t->mass_erase = kinetis_mdm_mass_erase;
+	target->enter_flash_mode = target_enter_flash_mode_stub;
+	target->mass_erase = kinetis_mdm_mass_erase;
 	adiv5_ap_ref(ap);
-	t->priv = ap;
-	t->priv_free = (void *)adiv5_ap_unref;
+	target->priv = ap;
+	target->priv_free = (priv_free_func)adiv5_ap_unref;
 
-	t->driver = "Kinetis Recovery (MDM-AP)";
-	t->regs_size = 0;
-	target_add_commands(t, kinetis_mdm_cmd_list, t->driver);
+	target->driver = "Kinetis Recovery (MDM-AP)";
+	target->regs_size = 0;
+	target_add_commands(target, kinetis_mdm_cmd_list, target->driver);
 
 	return true;
 }
 
 /* This is needed as a separate command, as there's no way to  *
  * tell a KE04 from other kinetis in kinetis_mdm_probe()       */
-static bool kinetis_mdm_cmd_ke04_mode(target_s *t, int argc, const char **argv)
+static bool kinetis_mdm_cmd_ke04_mode(target_s *target, int argc, const char **argv)
 {
 	(void)argc;
 	(void)argv;
 	/* Set a flag to ignore part of the status and assert reset */
-	t->ke04_mode = true;
-	tc_printf(t, "Mass erase for KE04 now allowed\n");
+	target->ke04_mode = true;
+	tc_printf(target, "Mass erase for KE04 now allowed\n");
 	return true;
 }
 
-static bool kinetis_mdm_mass_erase(target_s *t)
+static bool kinetis_mdm_mass_erase(target_s *const target, platform_timeout_s *const print_progess)
 {
-	adiv5_access_port_s *ap = t->priv;
+	adiv5_access_port_s *ap = target->priv;
 
 	/* Keep the MCU in reset as stated in KL25PxxM48SF0RM */
-	if (t->ke04_mode)
-		adiv5_ap_write(ap, MDM_CONTROL, MDM_CONTROL_SYS_RESET);
+	if (target->ke04_mode)
+		adiv5_ap_write(ap, MDM_CONTROL, MDM_CONTROL_SYS_RESET); /* FIXME: move this to enter_flash_mode? */
 
 	uint32_t status = adiv5_ap_read(ap, MDM_STATUS);
 	uint32_t control = adiv5_ap_read(ap, MDM_CONTROL);
-	tc_printf(t, "Requesting mass erase (status = 0x%" PRIx32 ")\n", status);
+	tc_printf(target, "Requesting mass erase (status = 0x%" PRIx32 ")\n", status);
 
 	/* This flag does not exist on KE04 */
-	if (!(status & MDM_STATUS_MASS_ERASE_ENABLED) && !t->ke04_mode) {
-		tc_printf(t, "ERROR: Mass erase disabled!\n");
+	if (!(status & MDM_STATUS_MASS_ERASE_ENABLED) && !target->ke04_mode) {
+		tc_printf(target, "ERROR: Mass erase disabled!\n");
 		return false;
 	}
 
 	/* Flag is not persistent */
-	t->ke04_mode = false;
+	target->ke04_mode = false;
 
 	if (!(status & MDM_STATUS_FLASH_READY)) {
-		tc_printf(t, "ERROR: Flash not ready!\n");
+		tc_printf(target, "ERROR: Flash not ready!\n");
 		return false;
 	}
 
 	if (status & MDM_STATUS_MASS_ERASE_ACK) {
-		tc_printf(t, "ERROR: Mass erase already in progress!\n");
+		tc_printf(target, "ERROR: Mass erase already in progress!\n");
 		return false;
 	}
 
 	adiv5_ap_write(ap, MDM_CONTROL, MDM_CONTROL_MASS_ERASE);
-	platform_timeout_s timeout;
-	platform_timeout_set(&timeout, 500);
 
 	do {
 		status = adiv5_ap_read(ap, MDM_STATUS);
-		target_print_progress(&timeout);
+		target_print_progress(print_progess);
 	} while (!(status & MDM_STATUS_MASS_ERASE_ACK));
-	tc_printf(t, "Mass erase acknowledged\n");
+	tc_printf(target, "Mass erase acknowledged\n");
 
 	do {
 		control = adiv5_ap_read(ap, MDM_CONTROL);
-		target_print_progress(&timeout);
+		target_print_progress(print_progess);
 	} while (!(control & MDM_CONTROL_MASS_ERASE));
-	tc_printf(t, "Mass erase complete\n");
+	tc_printf(target, "Mass erase complete\n");
 
 	return true;
 }

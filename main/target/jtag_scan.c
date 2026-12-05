@@ -3,7 +3,7 @@
  *
  * Copyright (C) 2011  Black Sphere Technologies Ltd.
  * Written by Gareth McMullin <gareth@blacksphere.co.nz>
- * Copyright (C) 2022-2023 1BitSquared <info@1bitsquared.com>
+ * Copyright (C) 2022-2024 1BitSquared <info@1bitsquared.com>
  * Modified by Rachel Mant <git@dragonmux.network>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -20,7 +20,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* This file implements JTAG protocol support.  Provides functionality
+/*
+ * This file implements JTAG protocol support.  Provides functionality
  * to detect devices on the scan chain and read their IDCODEs.
  * It depends on the low-level function provided by the platform's jtagtap.c.
  */
@@ -44,7 +45,7 @@ static void jtag_display_idcodes(void);
 static bool jtag_read_irs(void);
 static bool jtag_sanity_check(void);
 
-#if PC_HOSTED == 0
+#if CONFIG_BMDA == 0
 void jtag_add_device(const uint32_t dev_index, const jtag_dev_s *jtag_dev)
 {
 	if (dev_index == 0)
@@ -75,18 +76,13 @@ void jtag_add_device(const uint32_t dev_index, const jtag_dev_s *jtag_dev)
  */
 bool jtag_scan(void)
 {
-	/* Free the device list if any, and clean state ready */
-	target_list_free();
-
-	jtag_dev_count = 0;
-	memset(&jtag_devs, 0, sizeof(jtag_devs));
-
 	/*
 	 * Initialise the JTAG backend if it's not already
-	 * This will automatically do the SWD-to-JTAG sequence just in case we've got any SWJ-DP's in chain
+	 * This will automatically do the SWD-to-JTAG sequence just in case we've got
+	 * any SWD/JTAG DPs in the chain
 	 */
 	DEBUG_INFO("Resetting TAP\n");
-#if PC_HOSTED == 1
+#if CONFIG_BMDA == 1
 	if (!bmda_jtag_init()) {
 		DEBUG_ERROR("JTAG not available\n");
 		return false;
@@ -95,13 +91,26 @@ bool jtag_scan(void)
 	jtagtap_init();
 #endif
 
+	/* Reset the chain ready */
+	jtag_proc.jtagtap_reset();
+	return jtag_discover();
+}
+
+bool jtag_discover(void)
+{
+	/* Free the device list if any, and clean state ready */
+	target_list_free();
+
+	jtag_dev_count = 0;
+	memset(jtag_devs, 0, sizeof(jtag_devs));
+
 	/* Start by reading out the ID Codes for all the devices on the chain */
 	if (!jtag_read_idcodes() ||
 		/* Otherwise, try and learn the chain IR lengths */
 		!jtag_read_irs())
 		return false;
 
-	/* IRs are all succesfully accounted for, so clean up and do housekeeping */
+	/* IRs are all successfully accounted for, so clean up and do housekeeping */
 	DEBUG_INFO("Return to Run-Test/Idle\n");
 	jtag_proc.jtagtap_next(true, true);
 	jtagtap_return_idle(1);
@@ -120,7 +129,7 @@ bool jtag_scan(void)
 		postscan += jtag_devs[idx].ir_len;
 	}
 
-#if PC_HOSTED == 1
+#if CONFIG_BMDA == 1
 	/*Transfer needed device information to firmware jtag_devs */
 	for (size_t device = 0; device < jtag_dev_count; ++device)
 		bmda_add_jtag_dev(device, jtag_devs + device);
@@ -128,7 +137,7 @@ bool jtag_scan(void)
 
 	jtag_display_idcodes();
 
-#if PC_HOSTED == 1
+#if CONFIG_BMDA == 1
 	DEBUG_PROBE("Enumerated %" PRIu32 " devices\n", jtag_dev_count);
 	for (size_t device = 0; device < jtag_dev_count; ++device) {
 		const jtag_dev_s *dev = &jtag_devs[device];
@@ -139,7 +148,8 @@ bool jtag_scan(void)
 #endif
 
 	/* Check for known devices and handle accordingly */
-	for (size_t device = 0; device < jtag_dev_count; device++) {
+	const size_t devices = jtag_dev_count;
+	for (size_t device = 0; device < devices; device++) {
 		for (size_t descr = 0; dev_descr[descr].idcode; descr++) {
 			if ((jtag_devs[device].jd_idcode & dev_descr[descr].idmask) == dev_descr[descr].idcode) {
 				/* Call handler to initialise/probe device further */
@@ -150,13 +160,12 @@ bool jtag_scan(void)
 		}
 	}
 
-	return jtag_dev_count > 0;
+	return devices > 0;
 }
 
 static bool jtag_read_idcodes(void)
 {
-	/* Reset the chain ready and transition to Shift-DR */
-	jtag_proc.jtagtap_reset();
+	/* Transition to Shift-DR */
 	DEBUG_INFO("Change state to Shift-DR\n");
 	jtagtap_shift_dr();
 
@@ -167,10 +176,17 @@ static bool jtag_read_idcodes(void)
 		/* Try to read out 32 bits, while shifting in 1's */
 		uint32_t idcode = 0;
 		jtag_proc.jtagtap_tdi_tdo_seq((uint8_t *)&idcode, false, ones, 32);
-		/* If the IDCode read is all 1's, we've reached the end */
+		/*
+		 * If the IDCode read is all 1's, we've reached the end, similarly if it's all 0's
+		 * then something's wrong or we hit a bugged device in the chain and we're done.
+		 */
 		if (idcode == 0xffffffffU)
 			break;
-		/* Check if the max suported chain length is exceeded */
+		if (idcode == 0U) {
+			DEBUG_WARN("Bugged all-0 ID code found, considering scan complete\n");
+			break;
+		}
+		/* Check if the max supported chain length is exceeded */
 		if (device == JTAG_MAX_DEVS) {
 			DEBUG_ERROR("jtag_scan: Maximum chain length exceeded\n");
 			jtag_dev_count = 0;
@@ -190,7 +206,7 @@ static bool jtag_read_idcodes(void)
 
 static void jtag_display_idcodes(void)
 {
-#if ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 	for (size_t device = 0; device < jtag_dev_count; ++device) {
 		const char *description = "Unknown";
 		for (size_t idx = 0; dev_descr[idx].idcode; ++idx) {
@@ -228,20 +244,26 @@ static bool jtag_read_irs(void)
 	/* Grab the first device's quirks, if any */
 	jtag_ir_quirks_s ir_quirks = jtag_device_get_quirks(jtag_devs[0].jd_idcode);
 
+	bool ir_ignore = ir_quirks.ir_length & 0x80U;
+	ir_quirks.ir_length &= ~0x80U;
+
 	/* Try scanning out the IR for the device */
 	while (ir_len <= JTAG_MAX_IR_LEN) {
 		/* Read the next IR bit */
 		const bool next_bit = jtag_proc.jtagtap_next(false, true);
-		/* If we have quirks, validate the bit against the expected IR */
-		if (ir_quirks.ir_length && ((ir_quirks.ir_value >> ir_len) & 1U) != next_bit) {
-			DEBUG_ERROR("jtag_scan: IR does not match the expected value, bailing out\n");
-			jtag_dev_count = 0;
-			return false;
-		}
-		/* IEEE 1149.1 requires the first bit to be a 1, but not all devices conform (see #1130 on GH) */
-		if (ir_len == 0 && !next_bit)
-			DEBUG_WARN("jtag_scan: Sanity check failed: IR[0] shifted out as 0\n");
 
+		/* Only check the quirk value if we know and care about it */
+		if (!ir_ignore) {
+			/* If we have quirks, validate the bit against the expected IR */
+			if (ir_quirks.ir_length && ((ir_quirks.ir_value >> ir_len) & 1U) != next_bit) {
+				DEBUG_ERROR("jtag_scan: IR does not match the expected value, bailing out\n");
+				jtag_dev_count = 0;
+				return false;
+			}
+			/* IEEE 1149.1 requires the first bit to be a 1, but not all devices conform (see #1130 on GH) */
+			if (ir_len == 0 && !next_bit)
+				DEBUG_WARN("jtag_scan: Sanity check failed: IR[0] shifted out as 0\n");
+		}
 		/* The bit validated ok, so increment the counter */
 		++ir_len;
 
@@ -270,6 +292,10 @@ static bool jtag_read_irs(void)
 			ir_len = overrun;
 			/* Grab the device quirks for this new device, if any */
 			ir_quirks = jtag_device_get_quirks(jtag_devs[device].jd_idcode);
+
+			/* Check to see if we care about the value from the IR or not */
+			ir_ignore = ir_quirks.ir_length & 0x80U;
+			ir_quirks.ir_length &= ~0x80U;
 		}
 	}
 
@@ -277,7 +303,7 @@ static bool jtag_read_irs(void)
 	if (ir_len > JTAG_MAX_IR_LEN) {
 		DEBUG_ERROR("jtag_scan: Maximum IR length exceeded\n");
 		jtag_dev_count = 0;
-		return 0;
+		return false;
 	}
 	return true;
 }
@@ -287,9 +313,13 @@ static bool jtag_sanity_check(void)
 	/* Transition to Shift-DR */
 	DEBUG_INFO("Change state to Shift-DR\n");
 	jtagtap_shift_dr();
+	/* Preload entire DR chain of BYPASS with known 0 value */
+	jtag_proc.jtagtap_cycle(false, false, jtag_dev_count);
+
 	/* Count devices on chain */
 	size_t device = 0;
 	for (; device <= jtag_dev_count; ++device) {
+		/* Read back the known 0's, shift out 1's, expect reading 1 after the chain loops */
 		if (jtag_proc.jtagtap_next(false, true))
 			break;
 		/* Configure the DR pre/post scan values */
@@ -314,7 +344,7 @@ static bool jtag_sanity_check(void)
 
 void jtag_dev_write_ir(const uint8_t dev_index, const uint32_t ir)
 {
-	jtag_dev_s *device = &jtag_devs[dev_index];
+	jtag_dev_s *const device = &jtag_devs[dev_index];
 	/* If the request would duplicate work already done, do nothing */
 	if (ir == device->current_ir)
 		return;
@@ -322,26 +352,36 @@ void jtag_dev_write_ir(const uint8_t dev_index, const uint32_t ir)
 	/* Set all the other devices IR's to being in bypass */
 	for (size_t device_index = 0; device_index < jtag_dev_count; device_index++)
 		jtag_devs[device_index].current_ir = UINT32_MAX;
+	/* Put the current device IR into the requested state */
 	device->current_ir = ir;
 
 	/* Do the work to make the scanchain match the jtag_devs state */
 	jtagtap_shift_ir();
+	/* Once in Shift-IR, clock out 1's till we hit the right device in the chain */
 	jtag_proc.jtagtap_tdi_seq(false, ones, device->ir_prescan);
+	/* Then clock out the new IR value and drop into Exit1-IR on the last cycle if we're the last device */
 	jtag_proc.jtagtap_tdi_seq(!device->ir_postscan, (const uint8_t *)&ir, device->ir_len);
+	/* Make sure we're in Exit1-IR having clocked out 1's for any more devices on the chain */
 	jtag_proc.jtagtap_tdi_seq(true, ones, device->ir_postscan);
+	/* Now go through Update-IR and back to Idle */
 	jtagtap_return_idle(1);
 }
 
-void jtag_dev_shift_dr(const uint8_t dev_index, uint8_t *data_out, const uint8_t *data_in, const size_t clock_cycles)
+void jtag_dev_shift_dr(
+	const uint8_t dev_index, uint8_t *const data_out, const uint8_t *const data_in, const size_t clock_cycles)
 {
-	jtag_dev_s *device = &jtag_devs[dev_index];
+	const jtag_dev_s *const device = &jtag_devs[dev_index];
+	/* Switch into Shift-DR */
 	jtagtap_shift_dr();
+	/* Now we're in Shift-DR, clock out 1's till we hit the right device in the chain */
 	jtag_proc.jtagtap_tdi_seq(false, ones, device->dr_prescan);
+	/* Now clock out the new DR value and get the response */
 	if (data_out)
-		jtag_proc.jtagtap_tdi_tdo_seq(
-			(uint8_t *)data_out, !device->dr_postscan, (const uint8_t *)data_in, clock_cycles);
+		jtag_proc.jtagtap_tdi_tdo_seq(data_out, !device->dr_postscan, data_in, clock_cycles);
 	else
-		jtag_proc.jtagtap_tdi_seq(!device->dr_postscan, (const uint8_t *)data_in, clock_cycles);
+		jtag_proc.jtagtap_tdi_seq(!device->dr_postscan, data_in, clock_cycles);
+	/* Make sure we're in Exit1-DR having clocked out 1's for any more devices on the chain */
 	jtag_proc.jtagtap_tdi_seq(true, ones, device->dr_postscan);
+	/* Now go through Update-DR and back to Idle */
 	jtagtap_return_idle(1);
 }

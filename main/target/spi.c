@@ -1,7 +1,7 @@
 /*
  * This file is part of the Black Magic Debug project.
  *
- * Copyright (C) 2023 1BitSquared <info@1bitsquared.com>
+ * Copyright (C) 2023-2024 1BitSquared <info@1bitsquared.com>
  * Written by Rachel Mant <git@dragonmux.network>
  * All rights reserved.
  *
@@ -37,9 +37,9 @@
 static bool bmp_spi_flash_erase(target_flash_s *flash, target_addr_t addr, size_t length);
 static bool bmp_spi_flash_write(target_flash_s *flash, target_addr_t dest, const void *src, size_t length);
 
-#if PC_HOSTED == 0
+#if CONFIG_BMDA == 0
 static void bmp_spi_setup_xfer(
-	const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr_t address)
+	const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr32_t address)
 {
 	platform_spi_chip_select(device | 0x80U);
 
@@ -60,7 +60,7 @@ static void bmp_spi_setup_xfer(
 		platform_spi_xfer(bus, 0);
 }
 
-void bmp_spi_read(const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr_t address,
+void bmp_spi_read(const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr32_t address,
 	void *const buffer, const size_t length)
 {
 	/* Setup the transaction */
@@ -74,13 +74,13 @@ void bmp_spi_read(const spi_bus_e bus, const uint8_t device, const uint16_t comm
 	platform_spi_chip_select(device);
 }
 
-void bmp_spi_write(const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr_t address,
+void bmp_spi_write(const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr32_t address,
 	const void *const buffer, const size_t length)
 {
 	/* Setup the transaction */
 	bmp_spi_setup_xfer(bus, device, command, address);
 	/* Now write out back the data requested */
-	uint8_t *const data = (uint8_t *const)buffer;
+	const uint8_t *const data = (const uint8_t *)buffer;
 	for (size_t i = 0; i < length; ++i)
 		/* Do a write to read */
 		platform_spi_xfer(bus, data[i]);
@@ -88,7 +88,8 @@ void bmp_spi_write(const spi_bus_e bus, const uint8_t device, const uint16_t com
 	platform_spi_chip_select(device);
 }
 
-void bmp_spi_run_command(const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr_t address)
+void bmp_spi_run_command(
+	const spi_bus_e bus, const uint8_t device, const uint16_t command, const target_addr32_t address)
 {
 	/* Setup the transaction */
 	bmp_spi_setup_xfer(bus, device, command, address);
@@ -121,6 +122,7 @@ spi_flash_s *bmp_spi_add_flash(target_s *const target, const target_addr_t begin
 		spi_parameters.sector_size = 4096U;
 		spi_parameters.capacity = length;
 		spi_parameters.sector_erase_opcode = SPI_FLASH_OPCODE_SECTOR_ERASE;
+		DEBUG_WARN("SFDP read failed. Using best guess.\n");
 	}
 	DEBUG_INFO("Flash size: %" PRIu32 "MiB\n", (uint32_t)spi_parameters.capacity / (1024U * 1024U));
 
@@ -130,6 +132,7 @@ spi_flash_s *bmp_spi_add_flash(target_s *const target, const target_addr_t begin
 	flash->blocksize = spi_parameters.sector_size;
 	flash->write = bmp_spi_flash_write;
 	flash->erase = bmp_spi_flash_erase;
+	flash->mass_erase = bmp_spi_mass_erase;
 	flash->erased = 0xffU;
 	target_add_flash(target, flash);
 
@@ -141,29 +144,27 @@ spi_flash_s *bmp_spi_add_flash(target_s *const target, const target_addr_t begin
 	return spi_flash;
 }
 
-/* Note: These routines assume that the first Flash registered on the target is a SPI Flash device */
-bool bmp_spi_mass_erase(target_s *const target)
+bool bmp_spi_mass_erase(target_flash_s *const flash, platform_timeout_s *const print_progess)
 {
-	/* Extract the Flash structure and set up timeouts */
-	const spi_flash_s *const flash = (spi_flash_s *)target->flash;
-	platform_timeout_s timeout;
-	platform_timeout_set(&timeout, 500);
 	DEBUG_TARGET("Running %s\n", __func__);
-	/* Go into Flash mode and tell the Flash to enable writing */
-	target->enter_flash_mode(target);
-	flash->run_command(target, SPI_FLASH_CMD_WRITE_ENABLE, 0U);
-	if (!(bmp_spi_read_status(target, flash) & SPI_FLASH_STATUS_WRITE_ENABLED)) {
-		target->exit_flash_mode(target);
+
+	/* Extract the Target and Flash structure */
+	target_s *const target = flash->t;
+	const spi_flash_s *const spi_flash = (spi_flash_s *)flash;
+
+	/* Tell the Flash to enable writing */
+	spi_flash->run_command(target, SPI_FLASH_CMD_WRITE_ENABLE, 0U);
+	if (!(bmp_spi_read_status(target, spi_flash) & SPI_FLASH_STATUS_WRITE_ENABLED))
 		return false;
+
+	/* Execute a full chip erase and wait for the operation to complete */
+	spi_flash->run_command(target, SPI_FLASH_CMD_CHIP_ERASE, 0U);
+	while (bmp_spi_read_status(target, spi_flash) & SPI_FLASH_STATUS_BUSY) {
+		if (print_progess)
+			target_print_progress(print_progess);
 	}
 
-	/* Execute a full chip erase and wait for the operatoin to complete */
-	flash->run_command(target, SPI_FLASH_CMD_CHIP_ERASE, 0U);
-	while (bmp_spi_read_status(target, flash) & SPI_FLASH_STATUS_BUSY)
-		target_print_progress(&timeout);
-
-	/* Finally, leave Flash mode to conclude business */
-	return target->exit_flash_mode(target);
+	return true;
 }
 
 static bool bmp_spi_flash_erase(target_flash_s *const flash, const target_addr_t addr, const size_t length)

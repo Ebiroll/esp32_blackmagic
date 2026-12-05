@@ -30,7 +30,6 @@
 #include "exception.h"
 #include "gdb_packet.h"
 #include "morse.h"
-#include "libopencm3/cm3/common.h"
 
 
 #include "command.h"
@@ -66,7 +65,6 @@
 #include "lwip/netdb.h"
 #include "lwip/dns.h"
 
-unsigned short gdb_port = 2345;
 #include "platform.h"
 
 /* The examples use simple WiFi configuration that you can set via
@@ -103,13 +101,6 @@ esp_netif_ip_info_t ip_info = {
 #endif
 #endif
 
-/* This has to be aligned so the remote protocol can re-use it without causing Problems */
-static char pbuf[GDB_PACKET_BUFFER_SIZE + 1U] __attribute__((aligned(8)));
-
-char *gdb_packet_buffer()
-{
-	return pbuf;
-}
 
 /* FreeRTOS event group to signal when we are connected & ready to make a request */
 static EventGroupHandle_t wifi_event_group;
@@ -127,9 +118,6 @@ static const char *TAG = "blackmagic";
 
 
 
-// extern 
-void set_gdb_socket(int socket);
-void set_gdb_listen(int socket);
 
 static int s_retry_num = 0;
 
@@ -291,41 +279,6 @@ void wifi_init_softap(void)
 }
 #endif
 
-void old_gdb_application_thread(void *pvParameters)
-{
-	int sock, new_sd;
-	struct sockaddr_in address, remote;
-	int size;
-
-    ESP_LOGI(TAG, "create socket");
-	if ((sock = socket(AF_INET, SOCK_STREAM, 0)) < 0)
-		return;
-
-	address.sin_family = AF_INET;
-	address.sin_port = htons(gdb_port);
-	address.sin_addr.s_addr = INADDR_ANY;
-
-    ESP_LOGI(TAG, "bind");
-	if (bind(sock, (struct sockaddr *)&address, sizeof (address)) < 0)
-		return;
-
-	listen(sock, 0);
-    set_gdb_listen(sock);
-
-	size = sizeof(remote);
-
-    ESP_LOGI(TAG, "accept");
-
-	while (1) {
-		if ((new_sd = accept(sock, (struct sockaddr *)&remote, (socklen_t *)&size)) > 0) {
-			    printf("accepted new gdb connection 1\n");
-                set_gdb_socket(new_sd);
-                gdb_main(pbuf, GDB_PACKET_BUFFER_SIZE, size);
-	        }
-	}
-}
-
-
 static void bmp_poll_loop(void)
 {
 	SET_IDLE_STATE(false);
@@ -339,186 +292,49 @@ static void bmp_poll_loop(void)
 		char c = gdb_if_getchar_to(0);
 		if (c == '\x03' || c == '\x04')
 			target_halt_request(cur_target);
-		platform_pace_poll();
 #ifdef ENABLE_RTT
-		if (rtt_enabled)
+		else if (rtt_enabled)
 			poll_rtt(cur_target);
 #endif
+		platform_pace_poll();
 	}
 
 	SET_IDLE_STATE(true);
-	size_t size = gdb_getpacket(pbuf, GDB_PACKET_BUFFER_SIZE);
+	const gdb_packet_s *const packet = gdb_packet_receive();
 	// If port closed and target detached, stay idle
-	if (pbuf[0] != '\x04' || cur_target)
+	if (packet->data[0] != '\x04' || cur_target)
 		SET_IDLE_STATE(false);
-	gdb_main(pbuf, GDB_PACKET_BUFFER_SIZE, size);
+	gdb_main(packet);
 }
 
-static void bad_bmp_poll_loop(void)
-{
-	SET_IDLE_STATE(false);
-	while (gdb_target_running && cur_target) {
-		gdb_poll_target();
-
-		// Check again, as `gdb_poll_target()` may
-		// alter these variables.
-		if (!gdb_target_running || !cur_target)
-			break;
-		char c = gdb_if_getchar_to(0);
-		if (c == '\x03' || c == '\x04')
-			target_halt_request(cur_target);
-		platform_pace_poll();
-#ifdef ENABLE_RTT
-		if (rtt_enabled)
-			poll_rtt(cur_target);
-#endif
-	}
-
-    while (1) {
-        SET_IDLE_STATE(true);
-
-        //char c = gdb_if_getchar_to(0);
-		//if (c  == '\x03' || c  == '\x04') {
-		//	target_halt_request(cur_target);
-        //    printf("halt");
-        //}
-        //if (c!=0) {
-        //    pbuf[0]=c;
-        //}
-
-        size_t size = gdb_getpacket(pbuf, GDB_PACKET_BUFFER_SIZE);
-		if (pbuf[0]  == '\x03' || pbuf[0]  == '\x04') {
-			target_halt_request(cur_target);
-            if (cur_target) printf("halting\n");
-            int retries=6;
-
-            target_addr_t watch;
-	        target_halt_reason_e reason = target_halt_poll(cur_target, &watch);
-	        while (!reason && retries-->0) {
-                reason = target_halt_poll(cur_target, &watch);
-            }
-            gdb_poll_target();
-        }
-        // If port closed and target detached, stay idle
-        if (pbuf[0] != '\x04' || cur_target)
-            SET_IDLE_STATE(false);
-
-        gdb_main(pbuf, GDB_PACKET_BUFFER_SIZE, size);
-
-    }
-}
-
-static void main_loop(void)
-{
-     while (1) {
-		volatile exception_s e;
-		TRY_CATCH (e, EXCEPTION_ALL) {
-			bmp_poll_loop();
-		}
-		if (e.type) {
-			gdb_putpacketz("EFF");
-			target_list_free();
-			gdb_outf("Uncaught exception: %s\n", e.msg);
-			morse("TARGET LOST.", true);
-		}
-     }
-
-}
-
-
+/* This is the upstream main() loop from src/main.c, run as a FreeRTOS task */
 static void gdb_application_thread(void *pvParameters)
 {
-    char addr_str[128];
-    int addr_family = AF_INET; // (int)pvParameters;
-    int ip_protocol = 0;
-    int keepAlive = 1;
-    int keepIdle = 5;
-    int keepInterval = 10;
-    int keepCount = 4;
-    struct sockaddr_storage dest_addr;
+	(void)pvParameters;
 
-    if (addr_family == AF_INET) {
-        struct sockaddr_in *dest_addr_ip4 = (struct sockaddr_in *)&dest_addr;
-        dest_addr_ip4->sin_addr.s_addr = htonl(INADDR_ANY);
-        dest_addr_ip4->sin_family = AF_INET;
-        dest_addr_ip4->sin_port = htons(gdb_port);
-        ip_protocol = IPPROTO_TCP; // IPPROTO_IP;
-    }
+	if (gdb_if_init() != 0) {
+		ESP_LOGE(TAG, "Unable to start the GDB server");
+		vTaskDelete(NULL);
+		return;
+	}
 
-    int listen_sock = socket(addr_family, SOCK_STREAM, ip_protocol);
-    if (listen_sock < 0) {
-        ESP_LOGE(TAG, "Unable to create socket: errno %d", errno);
-        vTaskDelete(NULL);
-        return;
-    }
-    //int opt = 1;
-    //setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    // Note that by default IPV6 binds to both protocols, it is must be disabled
-    // if both protocols used at the same time (used in CI)
-    // setsockopt(listen_sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
-
-    ESP_LOGI(TAG, "Socket created");
-
-    int err = bind(listen_sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
-    if (err != 0) {
-        ESP_LOGE(TAG, "Socket unable to bind: errno %d", errno);
-        ESP_LOGE(TAG, "IPPROTO: %d", addr_family);
-        goto CLEAN_UP;
-    }
-    ESP_LOGI(TAG, "Socket bound, port %d", gdb_port);
-
-    err = listen(listen_sock, 1);
-    if (err != 0) {
-        ESP_LOGE(TAG, "Error occurred during listen: errno %d", errno);
-        goto CLEAN_UP;
-    }
-
-    while (1) {
-
-        ESP_LOGI(TAG, "Socket listening");
-
-        set_gdb_listen(listen_sock);
-
-        struct sockaddr_storage source_addr; // Large enough for both IPv4 or IPv6
-        socklen_t addr_len = sizeof(source_addr);
-        int sock = accept(listen_sock, (struct sockaddr *)&source_addr, &addr_len);
-        if (sock < 0) {
-            ESP_LOGE(TAG, "Unable to accept connection: errno %d", errno);
-            break;
-        }
-
-        // Set tcp keepalive option
-        setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(int));
-        setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(int));
-        setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(int));
-        setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(int));
-        // Convert ip address to string
-        if (source_addr.ss_family == PF_INET) {
-            inet_ntoa_r(((struct sockaddr_in *)&source_addr)->sin_addr, addr_str, sizeof(addr_str) - 1);
-        }
-        ESP_LOGI(TAG, "Socket accepted ip address: %s", addr_str);
-        printf("accepted new gdb connection\n");
-        set_gdb_socket(sock);
-        main_loop();
-        //bmp_poll_loop();
-
-        //SET_IDLE_STATE(true);
-        //size_t size =  gdb_getpacket(pbuf, GDB_PACKET_BUFFER_SIZE);
-        // If port closed and target detached, stay idle
-	    //if (pbuf[0] != '\x04' || cur_target)
-		//    SET_IDLE_STATE(false);
-        //gdb_main(pbuf, GDB_PACKET_BUFFER_SIZE, size);
-    }
-
-CLEAN_UP:
-    close(listen_sock);
-    vTaskDelete(NULL);
+	while (true) {
+		TRY (EXCEPTION_ALL) {
+			bmp_poll_loop();
+		}
+		CATCH () {
+		default:
+			gdb_put_packet_error(0xffU);
+			target_list_free();
+			gdb_outf("Uncaught exception: %s\n", exception_frame.msg);
+			morse("TARGET LOST.", true);
+		}
+	}
 }
 
-void main_task(void *parameters);
 
 
-void app_main()
+void app_main(void)
 {
 
     esp_err_t ret; 
@@ -561,7 +377,6 @@ void app_main()
     xTaskCreate(&gdb_application_thread, "gdb_thread", 4*4096, NULL, 17, NULL);
 
 
-   //xTaskCreate(&main_task, "main_task", 4*4096, NULL, 17, NULL);
 
     for(;;) {
         	EventBits_t uxBits=xEventGroupWaitBits(wifi_event_group, WIFI_FAIL_BIT,
@@ -584,19 +399,6 @@ void app_main()
 
         }
     }
-#if 0
-	while (true) {
-		volatile struct exception e;
-		TRY_CATCH(e, EXCEPTION_ALL) {
-			gdb_main();
-		}
-		if (e.type) {
-			gdb_putpacketz("EFF");
-			target_list_free();
-			morse("TARGET LOST.", 1);
-		}
-	}
-#endif
 	/* Should never get here */
 	return ;
 }

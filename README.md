@@ -17,8 +17,33 @@ https://github.com/markrages/blackmagic/tree/a1d5386ce43189f0ac23300bea9b4d9f268
  You need to connect the UART pins
 
 
-# Merges latest from black magic main repo 
-Sept 23 2023
+# Merges latest from black magic main repo
+Dec 2026, upstream https://codeberg.org/blackmagic-debug/blackmagic v2.1.0-51-g235d2c34,
+with the ESP32-C3 target from the upstream `feature/esp32-c3-support` branch merged in.
+
+The upstream sources are laid out as an ESP-IDF component:
+
+| upstream                                         | here           |
+|--------------------------------------------------|----------------|
+| `src/*.c`, `src/include/*.h`                     | `main/`        |
+| `src/platforms/common/{jtagtap,swdptap}.c, swo.h`| `main/`        |
+| `src/target/**`                                  | `main/target/` |
+
+Upstream files are copied unmodified. Everything ESP32 specific is in
+`main/main.c`, `main/platform.[ch]`, `main/gdb_if.c`, `main/swo_uart.c`,
+`main/usb.h`, `main/version.h` and `main/stm32flash/`.
+
+To merge a newer upstream version
+```
+git clone https://codeberg.org/blackmagic-debug/blackmagic.git /tmp/blackmagic
+git -C /tmp/blackmagic merge origin/feature/esp32-c3-support   # until it is on main
+scripts/sync_upstream.sh /tmp/blackmagic
+```
+
+RTT is not enabled, it needs a platform backend (`rtt_if.h`) that this port does not have yet.
+
+`sdkconfig.defaults` builds with `-Os` and the "single app large" partition table.
+If you have an old `sdkconfig.*` file, delete it so these defaults are picked up.
 
 # Platform IO
 The latest changes are tested with ESP32-C3
@@ -127,15 +152,15 @@ Works like charm.
 
 # Trace SWO
 
-It is possible to use trace swo if you configure it to use UART mode and 115200.
-You must also define thses in platform.h.
+It is possible to use trace swo in UART mode. The pins are set in platform.h.
 
 ```
-#define PLATFORM_HAS_TRACESWO 1
-#define TRACESWO_PIN 6
+#define PLATFORM_HAS_SWO
+#define SWO_ENCODING 2   // UART (NRZ)
+#define SWO_PIN 6
 // Workaround for driver, and to try STM info polling,
 // It also allows you to use the UART from the debugger.
-#define TRACESWO_DUMMY_TX 4
+#define SWO_DUMMY_TX_PIN 4
 ```
     
 Note that the debugger needs to be attached in order to get output on the serial device.
@@ -148,7 +173,7 @@ Add this,
 ```
 However now it is more useful, as extra uart port if you do
 ```
-(gdb) mon traceswo 115200
+(gdb) mon swo enable 115200
 (gdb) mon uart_send Hello there
 
 The uart data received within 500 ms will be printed in the debugger.
@@ -163,8 +188,13 @@ https://mcuoneclipse.com/2016/10/17/tutorial-using-single-wire-output-swo-with-a
 
 To start trace , do
 ```
-(gdb) monitor traceswo 115200
+(gdb) monitor swo enable 115200
 ```
+and to stop it
+```
+(gdb) monitor swo disable
+```
+Without a baud rate, upstream's default of 2250000 is used.
 
 
 # Quicker download

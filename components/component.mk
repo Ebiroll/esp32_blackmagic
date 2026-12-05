@@ -1,5 +1,0 @@
-
-COMPONENT_SRCDIRS := target
-COMPONENT_ADD_INCLUDEDIRS := libopencm3/include
-#COMPONENT_PRIV_INCLUDEDIRS := include
-
