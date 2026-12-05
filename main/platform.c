@@ -91,6 +91,21 @@ static void pins_init(void)
 		.pull_up_en = GPIO_PULLUP_DISABLE,
 	};
 	gpio_config(&io_conf);
+
+	/* JTAG: TDI is driven by us, TDO comes from the target (TMS/TCK are the SWD pins) */
+	const gpio_config_t tdi_conf = {
+		.intr_type = GPIO_INTR_DISABLE,
+		.mode = GPIO_MODE_OUTPUT,
+		.pin_bit_mask = 1ULL << TDI_PIN,
+	};
+	gpio_config(&tdi_conf);
+	const gpio_config_t tdo_conf = {
+		.intr_type = GPIO_INTR_DISABLE,
+		.mode = GPIO_MODE_INPUT,
+		.pin_bit_mask = 1ULL << TDO_PIN,
+		.pull_up_en = GPIO_PULLUP_ENABLE,
+	};
+	gpio_config(&tdo_conf);
 }
 
 void platform_init(void)

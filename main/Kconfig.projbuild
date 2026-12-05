@@ -1,5 +1,61 @@
 menu "Black Magic Probe"
 
+choice BMP_BOARD
+	prompt "Board (pin preset)"
+	default BMP_BOARD_C3_DEVKITM_1
+	help
+		Selects the default debug pins below. Each pin can still be changed.
+
+	config BMP_BOARD_C3_DEVKITM_1
+		bool "ESP32-C3-DevKitM-1 (and the original pin layout)"
+	config BMP_BOARD_C3_DEVKITC_02
+		bool "ESP32-C3-DevKitC-02 (ESP32-C3-WROOM-02)"
+		help
+			GPIO8 is the RGB LED and GPIO9 the Boot button on this board, so
+			the debug pins are on GPIO2-7 and GPIO10 instead.
+endchoice
+
+menu "Debug pins"
+
+config BMP_PIN_SWDIO
+	int "SWDIO / JTAG TMS GPIO"
+	default 6 if BMP_BOARD_C3_DEVKITC_02
+	default 8
+
+config BMP_PIN_SWCLK
+	int "SWCLK / JTAG TCK GPIO"
+	default 7 if BMP_BOARD_C3_DEVKITC_02
+	default 10
+
+config BMP_PIN_TDI
+	int "JTAG TDI GPIO"
+	default 4 if BMP_BOARD_C3_DEVKITC_02
+	default 5 if IDF_TARGET_ESP32C3
+	default 11
+
+config BMP_PIN_TDO
+	int "JTAG TDO GPIO"
+	default 5 if BMP_BOARD_C3_DEVKITC_02
+	default 9
+
+config BMP_PIN_NRST
+	int "Target nRST GPIO (read only for now)"
+	default 10 if BMP_BOARD_C3_DEVKITC_02
+	default 22 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32S3
+	default 2
+
+config BMP_PIN_SWO
+	int "SWO input GPIO (UART RX), also used by uart_scan"
+	default 3 if BMP_BOARD_C3_DEVKITC_02
+	default 6
+
+config BMP_PIN_SWO_DUMMY_TX
+	int "SWO UART TX GPIO (needed by the driver, used by uart_send)"
+	default 2 if BMP_BOARD_C3_DEVKITC_02
+	default 4
+
+endmenu
+
 choice BMP_WIFI_MODE
 	prompt "WiFi mode"
 	default BMP_WIFI_MODE_STA

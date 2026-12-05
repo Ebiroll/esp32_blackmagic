@@ -23,6 +23,7 @@
 #ifndef PLATFORM_H
 #define PLATFORM_H
 
+#include "sdkconfig.h"
 #include "timing.h"
 #include "driver/gpio.h"
 #include <freertos/FreeRTOS.h>
@@ -52,7 +53,7 @@ const char *platform_wifi_state(int argc, const char **argv);
 #endif
 
 /*
- * Pin assignment
+ * Pin assignment, set in menuconfig ("Black Magic Probe" -> "Debug pins")
  * https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html
  *
  * The ESP32 has no GPIO ports (unlike the STM32), the *_PORT values are dummies
@@ -63,18 +64,13 @@ const char *platform_wifi_state(int argc, const char **argv);
 #define TDO_PORT 0
 #define TCK_PORT 0
 
-#define TMS_PIN 8  /* On a WROVER module, pin 17 is the PSRAM clock */
-#define TDI_PIN 11
-#define TDO_PIN 9
-#define TCK_PIN 10
+#define TMS_PIN CONFIG_BMP_PIN_SWDIO
+#define TDI_PIN CONFIG_BMP_PIN_TDI
+#define TDO_PIN CONFIG_BMP_PIN_TDO
+#define TCK_PIN CONFIG_BMP_PIN_SWCLK
 
-/* Good pins for the ESP32-C3-DevKitM-1 */
-#define SWDIO_PIN 8
-#define SWCLK_PIN 10
-
-/* Good pins for the ESP32-C3-DevKitC-02 */
-//#define SWDIO_PIN 6
-//#define SWCLK_PIN 7
+#define SWDIO_PIN CONFIG_BMP_PIN_SWDIO
+#define SWCLK_PIN CONFIG_BMP_PIN_SWCLK
 
 #define SWDIO_PORT    0
 #define SWCLK_PORT    0
@@ -82,12 +78,12 @@ const char *platform_wifi_state(int argc, const char **argv);
 #define SWDIO_IN_PIN  SWDIO_PIN
 
 #define NRST_PORT 0
-#define NRST_PIN  22
+#define NRST_PIN  CONFIG_BMP_PIN_NRST
 
 /* SWO input, also used by the stm32flash UART boot loader commands */
-#define SWO_PIN 6
+#define SWO_PIN CONFIG_BMP_PIN_SWO
 /* The UART driver needs a TX pin as well */
-#define SWO_DUMMY_TX_PIN 4
+#define SWO_DUMMY_TX_PIN CONFIG_BMP_PIN_SWO_DUMMY_TX
 
 #define gpio_set_val(port, pin, value) \
 	do {                               \

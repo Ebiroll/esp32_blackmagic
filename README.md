@@ -40,6 +40,9 @@ git -C /tmp/blackmagic merge origin/feature/esp32-c3-support   # until it is on 
 scripts/sync_upstream.sh /tmp/blackmagic
 ```
 
+Changes to upstream files are kept in `patches/` and applied by the script. When a patch no
+longer applies, check whether upstream has the change now and delete the patch.
+
 RTT is not enabled, it needs a platform backend (`rtt_if.h`) that this port does not have yet.
 
 `sdkconfig.defaults` builds with `-Os` and the "single app large" partition table.
@@ -75,6 +78,85 @@ as a GitHub release. The `-merged.bin` file is a complete image:
 ```
 esptool.py --chip esp32c3 write_flash 0x0 blackmagic-esp32c3-merged.bin
 ```
+
+# Flashing
+
+Every build has a `merged.bin`: bootloader, partition table and firmware in one file,
+written at offset `0x0`.
+
+* GitHub: Actions run -> artifact `firmware-esp32c3-devkitc-02` (or `-devkitm-1`, `-esp32s3`),
+  or a release. File `blackmagic-<board>-merged.bin`.
+* PlatformIO: `.pio/build/<env>/firmware-merged.bin`
+
+## From a Chromebook
+
+Chrome can talk to the board's USB serial port directly, nothing to install:
+
+1. Connect the board's USB port (on the DevKitC-02 the micro-USB next to the CP210x chip).
+2. Open https://espressif.github.io/esptool-js/ in Chrome, baud rate 460800, click **Connect**
+   and pick the board's serial port. If it doesn't connect, hold **Boot**, press **Reset**,
+   release **Boot** and try again.
+3. Flash address `0x0`, choose `blackmagic-<board>-merged.bin`, click **Program**.
+4. Press **Reset**. For the WiFi questions, use the **Console** part of the same page
+   (115200 baud), or https://googlechromelabs.github.io/serial-terminal/
+
+Alternatively in the Linux container (Settings -> Developers -> Linux, then share the USB device
+with Linux): `pip install esptool` and
+`esptool.py --chip esp32c3 write_flash 0x0 blackmagic-esp32c3-devkitc-02-merged.bin`.
+
+# Pins
+
+Set in menuconfig, "Black Magic Probe" -> "Board" and "Debug pins". Presets:
+
+| Signal                 | ESP32-C3-DevKitM-1 | ESP32-C3-DevKitC-02 |
+|------------------------|--------------------|---------------------|
+| SWDIO / TMS            | GPIO8              | GPIO6               |
+| SWCLK / TCK            | GPIO10             | GPIO7               |
+| TDI                    | GPIO5              | GPIO4               |
+| TDO                    | GPIO9              | GPIO5               |
+| SWO (UART RX)          | GPIO6              | GPIO3               |
+| SWO dummy TX           | GPIO4              | GPIO2               |
+| UART bridge TX / RX    | GPIO0 / GPIO1      | GPIO0 / GPIO1       |
+
+On the DevKitC-02, GPIO8 drives the RGB LED and GPIO9 is the Boot button, so they are not used.
+With PlatformIO use the `esp32-c3-devkitc-02` environment; with ESP-IDF
+`idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;configs/esp32-c3-devkitc-02.defaults" build`.
+Always connect GND between the probe and the target.
+
+# Debugging a Radxa ROCK 5B (RK3588)
+
+The ARMv8-A (AArch64) support from upstream is built in (upstream only has it in BMDA, the
+host-side application). The RK3588's Cortex-A55 cores are known upstream; this port adds the
+Cortex-A76 identifiers (`patches/0002-adi-cortex-Add-Cortex-A76-identifiers.patch`). The A76 part
+is untested, `monitor swd_scan` with `monitor debug` output shows what was found.
+
+The RK3588 has its SWD port on the microSD card pins, used when no card is inserted:
+
+| microSD pin | RK3588 function | DevKitC-02 | DevKitM-1 |
+|-------------|-----------------|------------|-----------|
+| 1 (DAT2)    | SWCLK (TCK_M0)  | GPIO7      | GPIO10    |
+| 2 (CD/DAT3) | SWDIO (TMS_M0)  | GPIO6      | GPIO8     |
+| 6 (VSS)     | GND             | GND        | GND       |
+
+A microSD breakout board in the slot makes this easy. Don't connect the probe's 3V3 to the
+SD card's VDD.
+
+* Boot from eMMC or NVMe, not from an SD card.
+* The bootloader must leave `force_jtag` on (some RK3588 U-Boot builds turn it off).
+* Once Linux uses the SD controller the pins are taken. Disable the `sdmmc` node in the device
+  tree, or switch the pins back to SWD (from OpenCCA's RK3588 notes):
+  ```
+  devmem 0xFD58C318 32 0x40004000   # SYS_GRF SOC_CON6: force_jtag
+  devmem 0xFD5F8098 32 0xFF005500   # BUS_IOC GPIO4D IOMUX: SD pins to SWD
+  ```
+
+Then, with `gdb-multiarch`:
+```
+(gdb) target extended-remote <probe-ip>:2345
+(gdb) monitor swd_scan
+(gdb) attach 1
+```
+Scanning halts each core it finds, so a running Linux stops until you continue or detach.
 
 # WiFi setup
 
@@ -349,6 +431,11 @@ I (560) blackmagic: wifi_init_softap finished. SSID:blackmagic password:sesam123
 
 # Broken devkitc-02
 I never got it to work, probably due to Chip rev:   v0.2
+
+Update: ESP-IDF's default minimum chip revision for the ESP32-C3 is v0.3. The `esp32-c3-devkitc-02`
+build (`configs/esp32-c3-devkitc-02.defaults`) now sets `CONFIG_ESP32C3_REV_MIN_2=y`, so the image is
+built for v0.2 chips. Not yet tested on a v0.2 board. The boot log line `chip revision: v0.2`
+shows which revision you have.
 Disabling Nano did not work
 https://github.com/espressif/esp-idf/issues/9631
 ```
