@@ -1,0 +1,74 @@
+From 0806de989a5346e60782bd544f16e39a5f1c8299 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 21:51:22 +0000
+Subject: [PATCH] esp32c3: Fix up for the current upstream target API
+ (halt_poll watch width, per-Flash mass erase)
+
+---
+ src/target/esp32c3.c     | 7 +++----
+ src/target/riscv_debug.c | 3 ---
+ src/target/riscv_debug.h | 2 +-
+ 3 files changed, 4 insertions(+), 8 deletions(-)
+
+diff --git a/main/target/esp32c3.c b/main/target/esp32c3.c
+index 2437355d..11ba7100 100644
+--- a/main/target/esp32c3.c
++++ b/main/target/esp32c3.c
+@@ -131,7 +131,7 @@ static void esp32c3_disable_wdts(target_s *target);
+ static void esp32c3_restore_wdts(target_s *target);
+ static void esp32c3_halt_request(target_s *target);
+ static void esp32c3_halt_resume(target_s *target, bool step);
+-static target_halt_reason_e esp32c3_halt_poll(target_s *target, target_addr32_t *watch);
++static target_halt_reason_e esp32c3_halt_poll(target_s *target, target_addr64_t *watch);
+ 
+ static void esp32c3_spi_read(target_s *target, uint16_t command, target_addr32_t address, void *buffer, size_t length);
+ static void esp32c3_spi_write(
+@@ -179,8 +179,7 @@ bool esp32c3_probe(target_s *const target)
+ 	target->halt_request = esp32c3_halt_request;
+ 	target->halt_resume = esp32c3_halt_resume;
+ 	target->halt_poll = esp32c3_halt_poll;
+-	/* Provide an implementation of the mass erase command */
+-	target->mass_erase = bmp_spi_mass_erase;
++	/* Mass erase is provided per-Flash by bmp_spi_add_flash() below */
+ 	/* Special care must be taken during Flash programming */
+ 	target->enter_flash_mode = esp32c3_enter_flash_mode;
+ 	target->exit_flash_mode = esp32c3_exit_flash_mode;
+@@ -260,7 +259,7 @@ static void esp32c3_halt_resume(target_s *const target, const bool step)
+ 	riscv_halt_resume(target, step);
+ }
+ 
+-static target_halt_reason_e esp32c3_halt_poll(target_s *const target, target_addr32_t *const watch)
++static target_halt_reason_e esp32c3_halt_poll(target_s *const target, target_addr64_t *const watch)
+ {
+ 	const target_halt_reason_e reason = riscv_halt_poll(target, watch);
+ 	if (reason == TARGET_HALT_BREAKPOINT)
+diff --git a/main/target/riscv_debug.c b/main/target/riscv_debug.c
+index 6df6b80f..ae69d230 100644
+--- a/main/target/riscv_debug.c
++++ b/main/target/riscv_debug.c
+@@ -288,9 +288,6 @@ static void riscv_hart_memory_access_type(target_s *target);
+ static const char *riscv_target_description(target_s *target);
+ 
+ static bool riscv_check_error(target_s *target);
+-static void riscv_halt_request(target_s *target);
+-static void riscv_halt_resume(target_s *target, bool step);
+-static target_halt_reason_e riscv_halt_poll(target_s *target, target_addr64_t *watch);
+ static void riscv_reset(target_s *target);
+ 
+ void riscv_dmi_init(riscv_dmi_s *const dmi)
+diff --git a/main/target/riscv_debug.h b/main/target/riscv_debug.h
+index 485d04dc..a38bbd61 100644
+--- a/main/target/riscv_debug.h
++++ b/main/target/riscv_debug.h
+@@ -340,7 +340,7 @@ uint32_t riscv32_pack_data(const void *src, uint8_t access_width);
+ 
+ void riscv_halt_request(target_s *target);
+ void riscv_halt_resume(target_s *target, bool step);
+-target_halt_reason_e riscv_halt_poll(target_s *target, target_addr_t *watch);
++target_halt_reason_e riscv_halt_poll(target_s *target, target_addr64_t *watch);
+ 
+ void riscv32_mem_read(target_s *target, void *dest, target_addr64_t src, size_t len);
+ void riscv32_mem_write(target_s *target, target_addr64_t dest, const void *src, size_t len);
+-- 
+2.56.0
+

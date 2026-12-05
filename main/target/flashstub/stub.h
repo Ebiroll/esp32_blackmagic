@@ -23,9 +23,7 @@
 
 static inline void __attribute__((always_inline)) stub_exit(const int code)
 {
-	//__asm__("bkpt %0" ::"i"(code));
-	// be00
-	// .opcode = 0xBE00
+	__asm__("bkpt %0" ::"i"(code));
 }
 
 #endif /* TARGET_FLASHSTUB_STUB_H */

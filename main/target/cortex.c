@@ -44,20 +44,20 @@
 
 #define CORTEX_CPUID 0xd00U
 
-adiv5_access_port_s *cortex_ap(target_s *t)
+adiv5_access_port_s *cortex_ap(target_s *const target)
 {
-	return ((cortex_priv_s *)t->priv)->ap;
+	return ((cortex_priv_s *)target->priv)->ap;
 }
 
-void cortex_priv_free(void *priv)
+void cortex_priv_free(void *const priv)
 {
 	adiv5_ap_unref(((cortex_priv_s *)priv)->ap);
 	free(priv);
 }
 
-bool cortex_check_error(target_s *t)
+bool cortex_check_error(target_s *const target)
 {
-	adiv5_access_port_s *ap = cortex_ap(t);
+	adiv5_access_port_s *const ap = cortex_ap(target);
 	return adiv5_dp_error(ap->dp) != 0;
 }
 
@@ -66,6 +66,7 @@ uint32_t cortex_dbg_read32(target_s *const target, const uint16_t src)
 	/* Translate the offset given in the src parameter into an address in the debug address space and read */
 	const cortex_priv_s *const priv = (cortex_priv_s *)target->priv;
 	adiv5_access_port_s *const ap = cortex_ap(target);
+	ap->dp->quirks &= ~ADIV5_AP_ACCESS_BANKED;
 	uint32_t result = 0;
 	adiv5_mem_read(ap, &result, priv->base_addr + src, sizeof(result));
 	return result;
@@ -76,10 +77,11 @@ void cortex_dbg_write32(target_s *const target, const uint16_t dest, const uint3
 	/* Translate the offset given int he dest parameter into an address int he debug address space and write */
 	const cortex_priv_s *const priv = (cortex_priv_s *)target->priv;
 	adiv5_access_port_s *const ap = cortex_ap(target);
+	ap->dp->quirks &= ~ADIV5_AP_ACCESS_BANKED;
 	adiv5_mem_write(ap, priv->base_addr + dest, &value, sizeof(value));
 }
 
-void cortex_read_cpuid(target_s *target)
+void cortex_read_cpuid(target_s *const target)
 {
 	/*
 	 * The CPUID register is defined in the ARMv6, ARMv7 and ARMv8 architectures
@@ -101,14 +103,32 @@ void cortex_read_cpuid(target_s *target)
 	case CORTEX_A9:
 		target->core = "A9";
 		break;
+	case CORTEX_A55:
+		target->core = "A55";
+		break;
+	case CORTEX_A76:
+		target->core = "A76";
+		break;
+	case CORTEX_R4:
+		target->core = "R4";
+		break;
+	case CORTEX_R5:
+		target->core = "R5";
+		break;
 	case STAR_MC1:
 		target->core = "STAR-MC1";
 		break;
 	case CORTEX_M33:
 		target->core = "M33";
+		target->target_options |= CORTEXM_TOPT_FLAVOUR_V8M;
 		break;
 	case CORTEX_M23:
 		target->core = "M23";
+		target->target_options |= CORTEXM_TOPT_FLAVOUR_V8M;
+		break;
+	case CORTEX_M55:
+		target->core = "M55";
+		target->target_options |= CORTEXM_TOPT_FLAVOUR_V8M;
 		break;
 	case CORTEX_M3:
 		target->core = "M3";
@@ -124,9 +144,11 @@ void cortex_read_cpuid(target_s *target)
 		break;
 	case CORTEX_M0P:
 		target->core = "M0+";
+		target->target_options |= CORTEXM_TOPT_FLAVOUR_V6M;
 		break;
 	case CORTEX_M0:
 		target->core = "M0";
+		target->target_options |= CORTEXM_TOPT_FLAVOUR_V6M;
 		break;
 	default: {
 		const adiv5_access_port_s *const ap = cortex_ap(target);

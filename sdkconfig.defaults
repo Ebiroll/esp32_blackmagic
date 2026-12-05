@@ -1,0 +1,6 @@
+# Black Magic Debug is built with -Os upstream, and with all debug targets
+# enabled the firmware no longer fits the default 1MB app partition.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# The ESP32-C3-DevKitM-1 and DevKitC-02 (and most S3 boards) have 4MB or more
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

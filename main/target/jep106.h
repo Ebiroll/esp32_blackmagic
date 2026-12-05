@@ -52,17 +52,6 @@
  */
 #define ASCII_CODE_FLAG (1U << 15U) /* flag the code as legacy ASCII */
 
-/* 
- * BMD internal flag
- *
- * This is used to mark codes that are not part of the JEP106 or any other standard but are used
- * internally by BMD to identify targets that don't provide a usable identification code
- * 
- * These codes may be changed or removed at any time, and should not be relied upon outside of
- * the context of BMD
- */
-#define BMD_INTERNAL_FLAG (1U << 14U) /* flag the code as internal use in BMD */
-
 #define JEP106_MANUFACTURER_ARM          0x43bU /* ARM Ltd. */
 #define JEP106_MANUFACTURER_FREESCALE    0x00eU /* Freescale */
 #define JEP106_MANUFACTURER_NXP          0x015U /* NXP */
@@ -78,24 +67,28 @@
 #define JEP106_MANUFACTURER_GIGADEVICE   0x751U /* GigaDevice */
 #define JEP106_MANUFACTURER_RASPBERRY    0x913U /* Raspberry Pi */
 #define JEP106_MANUFACTURER_RENESAS      0x423U /* Renesas */
-#define JEP106_MANUFACTURER_XILINX       0x309U /* Xilinx */
+#define JEP106_MANUFACTURER_XILINX       0x309U /* Xilinx - Technically 0x049, but they use Ikanos Communications' code */
+#define JEP106_MANUFACTURER_FREMONT      0x80eU /* Fremont Micro Devices Ltd */
 #define JEP106_MANUFACTURER_ESPRESSIF    0xc12U /* Espressif */
-
-/* BMD internal codes */
-/* WCH AKA Nanjing Qinheng Microelectronics */
-#define NOT_JEP106_MANUFACTURER_WCH (BMD_INTERNAL_FLAG | 0x01U) /* WCH (WinChipHead) */
+/*
+ * This JEP code is used on RISC-V by GigaDevice, because
+ * "Note: The Bumblebee core used for this MCU is jointly developed by Nuclei System Technology and Andes Technology."
+ */
+#define JEP106_MANUFACTURER_ANDES  0x61eU /* Andes Technology Corporation */
+#define JEP106_MANUFACTURER_NUCLEI 0xa36U /* Nuclei System Technology */
 
 /*
- * This JEP code should belong to "Andes Technology Corporation", but is used on RISC-V by GigaDevice,
- * so in the unlikely event we need to support chips by them, here be dragons.
+ * Used by WCH (WinChipHead) aka Nanjing Qinheng Microelectronics
+ * Not the same company but related
  */
-#define JEP106_MANUFACTURER_RV_GIGADEVICE 0x61eU
+#define JEP106_MANUFACTURER_WCH 0x72aU /* Nanjing Yihuo Technology */
 
 /*
  * This code is not listed in the JEP106 standard, but is used by some stm32f1 clones
  * since we're not using this code elsewhere let's switch to the stm code.
  */
-#define JEP106_MANUFACTURER_ERRATA_CS 0x555U
+#define JEP106_MANUFACTURER_ERRATA_CS       0x555U
+#define JEP106_MANUFACTURER_ERRATA_CS_ASCII 0x8055U
 
 /*
  * CPU2 for STM32W(L|B) uses ARM's JEP-106 continuation code (4) instead of
