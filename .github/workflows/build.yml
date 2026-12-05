@@ -9,13 +9,22 @@ on:
 
 jobs:
   esp-idf:
-    name: ESP-IDF ${{ matrix.target }}
+    name: ESP-IDF ${{ matrix.name }}
     runs-on: ubuntu-latest
     container: espressif/idf:release-v5.5
     strategy:
       fail-fast: false
       matrix:
-        target: [esp32c3, esp32s3]
+        include:
+          - name: esp32c3-devkitm-1
+            target: esp32c3
+            defaults: sdkconfig.defaults
+          - name: esp32c3-devkitc-02
+            target: esp32c3
+            defaults: sdkconfig.defaults;configs/esp32-c3-devkitc-02.defaults
+          - name: esp32s3
+            target: esp32s3
+            defaults: sdkconfig.defaults
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,32 +36,36 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           . "$IDF_PATH/export.sh"
-          idf.py set-target ${{ matrix.target }} build
+          idf.py -D SDKCONFIG_DEFAULTS="${{ matrix.defaults }}" set-target ${{ matrix.target }} build
 
       - name: Package
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
-          t=${{ matrix.target }}
+          n=${{ matrix.name }}
           mkdir -p dist
           cd build
-          # One image to flash at 0x0: esptool.py --chip $t write_flash 0x0 blackmagic-$t-merged.bin
-          python -m esptool --chip "$t" merge_bin -o "../dist/blackmagic-$t-merged.bin" @flash_args
-          cp esp32_blackmagic.bin "../dist/blackmagic-$t-app.bin"
-          cp esp32_blackmagic.elf "../dist/blackmagic-$t.elf"
-          cp bootloader/bootloader.bin "../dist/blackmagic-$t-bootloader.bin"
-          cp partition_table/partition-table.bin "../dist/blackmagic-$t-partition-table.bin"
-          cp flash_args "../dist/blackmagic-$t-flash_args.txt"
+          # One image to flash at 0x0: esptool.py write_flash 0x0 blackmagic-$n-merged.bin
+          python -m esptool --chip ${{ matrix.target }} merge_bin -o "../dist/blackmagic-$n-merged.bin" @flash_args
+          cp esp32_blackmagic.bin "../dist/blackmagic-$n-app.bin"
+          cp esp32_blackmagic.elf "../dist/blackmagic-$n.elf"
+          cp bootloader/bootloader.bin "../dist/blackmagic-$n-bootloader.bin"
+          cp partition_table/partition-table.bin "../dist/blackmagic-$n-partition-table.bin"
+          cp flash_args "../dist/blackmagic-$n-flash_args.txt"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: firmware-${{ matrix.target }}
+          name: firmware-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
 
   platformio:
-    name: PlatformIO esp32-c3-devkitm-1
+    name: PlatformIO ${{ matrix.env }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [esp32-c3-devkitm-1, esp32-c3-devkitc-02]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,22 +84,24 @@ jobs:
       - name: Build
         run: |
           pip install platformio
-          pio run -e esp32-c3-devkitm-1
+          pio run -e ${{ matrix.env }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: firmware-platformio-esp32c3
+          name: platformio-${{ matrix.env }}
           path: |
-            .pio/build/esp32-c3-devkitm-1/firmware.bin
-            .pio/build/esp32-c3-devkitm-1/firmware.elf
-            .pio/build/esp32-c3-devkitm-1/bootloader.bin
-            .pio/build/esp32-c3-devkitm-1/partitions.bin
+            .pio/build/${{ matrix.env }}/firmware-merged.bin
+            .pio/build/${{ matrix.env }}/firmware.bin
+            .pio/build/${{ matrix.env }}/firmware.elf
+            .pio/build/${{ matrix.env }}/bootloader.bin
+            .pio/build/${{ matrix.env }}/partitions.bin
           if-no-files-found: error
 
   release:
     name: Publish release
-    # Only for version tags, e.g. git tag v2.1.0-esp32.1 && git push --tags
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Version tags (git tag v2.1.0-esp32.1 && git push origin v2.1.0-esp32.1) publish a
+    # release; pushes to master update the rolling "nightly" pre-release.
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/master')
     needs: [esp-idf, platformio]
     runs-on: ubuntu-latest
     permissions:
@@ -94,11 +109,23 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: firmware-esp32*
+          pattern: firmware-*
           path: dist
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            flags=()
+            # v2.1.0-esp32-rc1 and the like are pre-releases
+            [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes "${flags[@]}"
+          else
+            gh release delete nightly --cleanup-tag --yes || true
+            gh release create nightly dist/* --prerelease --target "$GITHUB_SHA" \
+              --title "Nightly build" \
+              --notes "Latest build of master ($GITHUB_SHA). Flash blackmagic-<board>-merged.bin at offset 0x0."
+          fi
