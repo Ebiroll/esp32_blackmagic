@@ -1,0 +1,104 @@
+name: Build firmware
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  esp-idf:
+    name: ESP-IDF ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v5.5
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32c3, esp32s3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so `git describe` gives a proper firmware version
+          fetch-depth: 0
+
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh"
+          idf.py set-target ${{ matrix.target }} build
+
+      - name: Package
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          t=${{ matrix.target }}
+          mkdir -p dist
+          cd build
+          # One image to flash at 0x0: esptool.py --chip $t write_flash 0x0 blackmagic-$t-merged.bin
+          python -m esptool --chip "$t" merge_bin -o "../dist/blackmagic-$t-merged.bin" @flash_args
+          cp esp32_blackmagic.bin "../dist/blackmagic-$t-app.bin"
+          cp esp32_blackmagic.elf "../dist/blackmagic-$t.elf"
+          cp bootloader/bootloader.bin "../dist/blackmagic-$t-bootloader.bin"
+          cp partition_table/partition-table.bin "../dist/blackmagic-$t-partition-table.bin"
+          cp flash_args "../dist/blackmagic-$t-flash_args.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  platformio:
+    name: PlatformIO esp32-c3-devkitm-1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          # ESP-IDF's Python dependencies don't install on the newest Python yet
+          python-version: '3.12'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Build
+        run: |
+          pip install platformio
+          pio run -e esp32-c3-devkitm-1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-platformio-esp32c3
+          path: |
+            .pio/build/esp32-c3-devkitm-1/firmware.bin
+            .pio/build/esp32-c3-devkitm-1/firmware.elf
+            .pio/build/esp32-c3-devkitm-1/bootloader.bin
+            .pio/build/esp32-c3-devkitm-1/partitions.bin
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    # Only for version tags, e.g. git tag v2.1.0-esp32.1 && git push --tags
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [esp-idf, platformio]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-esp32*
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
