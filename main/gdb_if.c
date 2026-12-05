@@ -27,6 +27,7 @@
 #include "general.h"
 #include "platform.h"
 #include "gdb_if.h"
+#include "exception.h"
 
 #include "sdkconfig.h"
 #include "esp_log.h"
@@ -132,8 +133,13 @@ char gdb_if_getchar(void)
 	const ssize_t result = recv(gdb_if_conn, &value, 1, 0);
 	if (result <= 0) {
 		gdb_if_disconnect();
-		/* EOT tells the GDB server the connection went away, so it detaches from the target */
-		return '\x04';
+		/*
+		 * Unwind to the main loop, which detaches from and frees the targets,
+		 * so the next GDB connection starts from a clean state.
+		 */
+		raise_exception(EXCEPTION_ERROR, "Target lost in stub");
+		/* Not reached. Return '+' in case we were waiting for an ACK */
+		return '+';
 	}
 	return value;
 }
