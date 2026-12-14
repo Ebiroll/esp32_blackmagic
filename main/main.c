@@ -65,6 +65,11 @@ static void bmp_poll_loop(void)
 			poll_rtt(cur_target);
 #endif
 		platform_pace_poll();
+		/*
+		 * Give lower-priority tasks (IDLE, which feeds the task watchdog) a tick: without it this loop polls the
+		 * target nonstop for as long as it runs and the watchdog reports gdb_thread every 5 s.
+		 */
+		vTaskDelay(1);
 	}
 
 	SET_IDLE_STATE(true);

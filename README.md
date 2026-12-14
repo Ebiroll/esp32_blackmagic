@@ -158,6 +158,115 @@ Then, with `gdb-multiarch`:
 ```
 Scanning halts each core it finds, so a running Linux stops until you continue or detach.
 
+# Debugging a Raspberry Pi 4 (BCM2711)
+
+The BCM2711 has JTAG only, no SWD. Its four Cortex-A72 cores have ARMv8.0-A debug, which upstream's
+component table did not list; `patches/0003-adi-cortex-Add-Cortex-A72-identifiers.patch` adds them.
+Patches 0004-0013 fix upstream bugs in AArch64 debugging that showed up on the Pi 4:
+
+| Patch | Fixes |
+|-------|-------|
+| 0004 | register block size (corrupt `g` reply) |
+| 0005 | 32-bit stack pointer move, registers saved twice per halt, scan leaving cores halted |
+| 0006 | 64-bit addresses parsed as 32-bit in the m, M, X and Z packets |
+| 0007 | breakpoints and watchpoints only matching at EL0 (never in a kernel) |
+| 0008 | endless loops when the core does not answer (probe hang, watchdog messages) |
+| 0009 | GDB's `break` writing a BRK into the target (it crashes a kernel); now a hardware breakpoint |
+| 0010 | pc taken as DLR - 4: one instruction executed twice after every halt |
+| 0011 | 64-bit register writes (`set $pc = ...`) refused |
+| 0012 | memory access mode underrun (bad data, then every access failing), 32-bit write addresses |
+| 0013 | memory access failing after a single step (single-step state left set while halted) |
+
+## Wiring: five wires
+
+Only TMS, TCK, TDI, TDO and GND are connected. Leave everything else on the Pi's header free:
+
+* **TRST** (pin 15) is not wired. The probe resets the debug port through TMS instead, but TRST
+  must then be *pulled up* on the Pi (see below), or the port stays in reset.
+* **RTCK** (pin 16) is not wired; the probe uses a fixed clock.
+* **3.3 V** is not wired. Each board is powered from its own USB; joining the 3.3 V rails of two
+  powered boards can damage them. The probe does not measure the target voltage, so
+  `Target voltage: Unknown` is expected.
+
+| Signal | Pi 4 header pin | Pi GPIO (ALT4) | DevKitC-02 | DevKitM-1 |
+|--------|-----------------|----------------|------------|-----------|
+| TMS    | 13              | GPIO27         | GPIO6      | GPIO8     |
+| TDO    | 18              | GPIO24         | GPIO5      | GPIO9     |
+| GND    | 20              |                | GND        | GND       |
+| TCK    | 22              | GPIO25         | GPIO7      | GPIO10    |
+| TDI    | 37              | GPIO26         | GPIO4      | GPIO5     |
+
+Note that TDI and TDO keep their names from the Pi's side: the probe's TDI output (GPIO4 on the
+DevKitC-02) goes to the Pi's TDI input, pin 37.
+
+Where the pins are on the 40-pin header, seen from above with the USB and Ethernet ports at the
+bottom, so the header runs along the right-hand edge (pin 1 is the square pad, at the end away
+from the USB ports; the even pins are on the board's edge):
+
+```
+              odd   even
+      3.3V  1  o  o   2  5V
+            3  o  o   4  5V
+            5  o  o   6  GND
+            7  o  o   8
+       GND  9  o  o  10
+           11  o  o  12
+  TMS -->  13  X  o  14  GND
+           15  .  o  16          . = TRST (15) and RTCK (16): leave free
+      3.3V 17  o  X  18  <-- TDO
+           19  o  X  20  <-- GND
+           21  o  X  22  <-- TCK
+           23  o  o  24
+       GND 25  o  o  26
+           27  o  o  28
+           29  o  o  30  GND
+           31  o  o  32
+           33  o  o  34  GND
+           35  o  o  36
+  TDI -->  37  X  o  38
+       GND 39  o  o  40
+```
+
+Any GND pin works; pin 20 sits next to TDO and TCK.
+
+## Switching the Pi's pins to JTAG
+
+Two things are needed, tested on a Pi 4 under NSK:
+
+1. **`enable_jtag_gpio=1` in `config.txt`.** The firmware then enables the debug port at boot,
+   which does more than switch the pins: setting GPIO 22-27 to ALT4 from the running OS without
+   this line gives `JTAG device scan failed`.
+2. **TRST (GPIO22) pulled up.** `enable_jtag_gpio=1` leaves the pins pulled *down*, and with TRST
+   unconnected the debug port then stays in reset (`JTAG device scan failed`). Either
+   * add `gpio=22,27=pu` to `config.txt` (pulls TRST and TMS up from boot), or
+   * under NSK run `jtag on` after each boot.
+
+```
+# config.txt
+enable_jtag_gpio=1
+gpio=22,27=pu
+```
+
+With both in place, NSK's `jtag off` and `jtag on` switch the pins away and back at run time,
+and the scan fails and works again accordingly. `jtag show` draws the header in a kitty terminal.
+
+## Debugging
+
+```
+(gdb) target extended-remote <probe-ip>:2345
+(gdb) monitor jtag_scan
+(gdb) file kernel.elf
+(gdb) attach 1
+```
+
+`jtag_scan` lists four `ARM Cortex-A (ARMv8-A) A72` targets, one per core. Targets 1-4 are
+cores 0-3; `attach <n>` halts only that core, the others keep running. The scan halts each core
+briefly to identify it and lets it run again.
+
+Use hardware breakpoints (`hbreak`): kernel code is usually in read-only memory. Delete them
+before you `detach`. If GDB goes away while a core is running, its breakpoints stay in the
+core; the next `jtag_scan` clears them.
+
 # WiFi setup
 
 By default the probe joins an existing network (station mode). On first boot, or when the

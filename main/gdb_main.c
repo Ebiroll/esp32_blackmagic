@@ -142,16 +142,17 @@ int32_t gdb_main_loop(target_controller_s *const tc, const gdb_packet_s *const p
 		break;
 	}
 	case 'm': { /* 'm addr,len': Read len bytes from addr */
-		uint32_t addr, len;
+		target_addr64_t addr;
+		uint32_t len;
 		ERROR_IF_NO_TARGET();
-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
+		if (read_hex64(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
 			if (len > GDB_PACKET_BUFFER_SIZE / 2U) {
 				gdb_put_packet_error(2U);
 				break;
 			}
-			DEBUG_GDB("m packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
+			DEBUG_GDB("m packet: addr = %" PRIx64 ", len = %" PRIx32 "\n", addr, len);
 			char *mem = gdb_packet_buffer() + GDB_PACKET_BUFFER_SIZE / 2U;
-			if (target_mem32_read(cur_target, mem, addr, len))
+			if (target_mem64_read(cur_target, mem, addr, len))
 				gdb_put_packet_error(1U);
 			else
 				gdb_put_packet_hex(mem, len);
@@ -171,18 +172,18 @@ int32_t gdb_main_loop(target_controller_s *const tc, const gdb_packet_s *const p
 		break;
 	}
 	case 'M': { /* 'M addr,len:XX': Write len bytes to addr */
-		uint32_t addr = 0;
+		target_addr64_t addr = 0;
 		uint32_t len = 0;
 		ERROR_IF_NO_TARGET();
-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
+		if (read_hex64(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
 			if (len > (packet->size - (size_t)(rest - packet->data)) / 2U) {
 				gdb_put_packet_error(2U);
 				break;
 			}
-			DEBUG_GDB("M packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
+			DEBUG_GDB("M packet: addr = %" PRIx64 ", len = %" PRIx32 "\n", addr, len);
 			char *mem = gdb_packet_buffer();
 			unhexify(mem, rest, len);
-			if (target_mem32_write(cur_target, addr, mem, len))
+			if (target_mem64_write(cur_target, addr, mem, len))
 				gdb_put_packet_error(1U);
 			else
 				gdb_put_packet_ok();
@@ -273,8 +274,8 @@ int32_t gdb_main_loop(target_controller_s *const tc, const gdb_packet_s *const p
 			 * P packets are in the form P[reg]=<value> where [reg] is a hexadecimal-encoded register number
 			 * and <value> is a hexadecimal encoded value to write to the register. Seeing a register and
 			 * its value must be present, use tools like strtoul() and unhexify() to extract the value.
-			 * For now we only support 32-bit targets which have registers the same width, so constrain
-			 * the value buffer accordingly. If the `=` is missing it's an invalid packet.
+			 * Registers are at most 64 bits wide (AArch64), so constrain the value buffer accordingly.
+			 * If the `=` is missing it's an invalid packet.
 			 */
 			uint32_t reg;
 
@@ -284,12 +285,12 @@ int32_t gdb_main_loop(target_controller_s *const tc, const gdb_packet_s *const p
 				break;
 			}
 			const size_t value_length = strlen(rest) / 2U;
-			/* If the value is bigger than 4 bytes report error */
-			if (value_length > 4U) {
+			/* If the value is bigger than 8 bytes report error */
+			if (value_length > 8U) {
 				gdb_put_packet_error(0xffU);
 				break;
 			}
-			uint8_t value[4] = {0};
+			uint8_t value[8] = {0};
 			unhexify(value, rest, value_length);
 			/* Finally, write the converted value to the target */
 			if (target_reg_write(cur_target, reg, value, sizeof(value)) != 0)
@@ -356,16 +357,16 @@ int32_t gdb_main_loop(target_controller_s *const tc, const gdb_packet_s *const p
 		break;
 
 	case 'X': { /* 'X addr,len:XX': Write binary data to addr */
-		target_addr32_t addr;
+		target_addr64_t addr;
 		uint32_t len;
 		ERROR_IF_NO_TARGET();
-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
+		if (read_hex64(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
 			if (len > (packet->size - (size_t)(rest - packet->data))) {
 				gdb_put_packet_error(2U);
 				break;
 			}
-			DEBUG_GDB("X packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
-			if (target_mem32_write(cur_target, addr, rest, len))
+			DEBUG_GDB("X packet: addr = %" PRIx64 ", len = %" PRIx32 "\n", addr, len);
+			if (target_mem64_write(cur_target, addr, rest, len))
 				gdb_put_packet_error(1U);
 			else
 				gdb_put_packet_ok();
@@ -916,10 +917,10 @@ static void handle_z_packet(const gdb_packet_s *const packet)
 {
 	uint32_t type;
 	uint32_t len;
-	uint32_t addr;
+	target_addr64_t addr;
 	const char *rest = NULL;
 
-	if (read_dec32(packet->data + 1U, &rest, &type, ',') && read_hex32(rest, &rest, &addr, ',') &&
+	if (read_dec32(packet->data + 1U, &rest, &type, ',') && read_hex64(rest, &rest, &addr, ',') &&
 		read_dec32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
 		int ret = 0;
 		if (packet->data[0] == 'Z')

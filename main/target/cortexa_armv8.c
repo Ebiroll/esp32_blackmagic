@@ -181,6 +181,7 @@ typedef struct cortexa_armv8_priv {
 
 #define CORTEXA_CORE_STATUS_ITR_ERR           (1U << 0U)
 #define CORTEXA_CORE_STATUS_FAULT_CACHE_VALID (1U << 1U)
+#define CORTEXA_CORE_STATUS_REGS_SAVED        (1U << 2U) /* core_regs holds the halted core's registers */
 
 /*
  * Instruction encodings for the system registers
@@ -190,7 +191,7 @@ typedef struct cortexa_armv8_priv {
  */
 #define A64_MRS_INSN                       0xd5300000U
 #define A64_MSR_INSN                       0xd5100000U
-#define A64_ADD_IMM_INSN                   0x11000000U
+#define A64_ADD_IMM_INSN                   0x91000000U /* ADD (immediate), 64-bit: sp is 64 bits */
 #define A64_MRS(Xt, systemreg)             (A64_MRS_INSN | ((systemreg) << 5U) | (Xt))
 #define A64_MSR(systemreg, Xt)             (A64_MSR_INSN | ((systemreg) << 5U) | (Xt))
 #define A64_ADD_IMM(sp, Rd, Rn, imm12, sh) (A64_ADD_IMM_INSN | ((sh) << 22U) | ((imm12) << 10U) | ((Rn) << 5U) | ((Rd)))
@@ -461,7 +462,11 @@ bool cortexa_armv8_cti_probe(adiv5_access_port_s *const ap, const target_addr_t 
 	target_halt_reason_e reason = TARGET_HALT_RUNNING;
 	while (!platform_timeout_is_expired(&timeout) && reason == TARGET_HALT_RUNNING)
 		reason = target_halt_poll(target, NULL);
-	if (reason != TARGET_HALT_REQUEST) {
+	/*
+	 * Any halt will do: a core can already be halted for another reason, e.g. at a hardware breakpoint left
+	 * behind by a debug session that ended while the core was running.
+	 */
+	if (reason == TARGET_HALT_RUNNING || reason == TARGET_HALT_ERROR) {
 		DEBUG_ERROR("Failed to halt the core, reason: %d\n", reason);
 		return false;
 	}
@@ -480,6 +485,12 @@ bool cortexa_armv8_cti_probe(adiv5_access_port_s *const ap, const target_addr_t 
 	DEBUG_TARGET("%s %s core has %u breakpoint and %u watchpoint units available\n", target->driver, target->core,
 		priv->base.breakpoints_available, priv->base.watchpoints_available);
 
+	/* A new probe knows of no breakpoints: disable any left in the core by an earlier session */
+	for (uint8_t i = 0; i < priv->base.breakpoints_available; ++i)
+		cortex_dbg_write32(target, CORTEXA_DBG_BCR_EL1(i), 0U);
+	for (uint8_t i = 0; i < priv->base.watchpoints_available; ++i)
+		cortex_dbg_write32(target, CORTEXA_DBG_WCR_EL1(i), 0U);
+
 	/* XXX: Detect optional features */
 
 	target->attach = cortexa_armv8_attach;
@@ -491,7 +502,8 @@ bool cortexa_armv8_cti_probe(adiv5_access_port_s *const ap, const target_addr_t 
 	target->regs_write = cortexa_armv8_regs_write;
 	target->reg_read = cortexa_armv8_reg_read;
 	target->reg_write = cortexa_armv8_reg_write;
-	target->regs_size = sizeof(uint64_t) * CORTEXA_ARMV8_GENERAL_REG_COUNT;
+	/* x0-x30, sp and pc are 64-bit, cpsr 32-bit: the layout regs_read() and regs_write() use */
+	target->regs_size = sizeof(uint64_t) * (CORTEXA_ARMV8_GENERAL_REG_COUNT + 2U) + sizeof(uint32_t);
 
 	target->mem_read = cortexa_armv8_mem_read;
 	target->mem_write = cortexa_armv8_mem_write;
@@ -500,6 +512,9 @@ bool cortexa_armv8_cti_probe(adiv5_access_port_s *const ap, const target_addr_t 
 	target->breakwatch_clear = cortexa_armv8_breakwatch_clear;
 
 	target_check_error(target);
+
+	/* The probe halted the core to identify it: let it run again, a scan should not stop the target */
+	target_halt_resume(target, false);
 
 	return true;
 }
@@ -560,13 +575,30 @@ static target_halt_reason_e cortexa_armv8_halt_poll(target_s *const target, targ
 	/* Ensure the OS lock is cleared as a precaution */
 	cortexa_armv8_oslock_unlock(target);
 
+	/*
+	 * Leave single-step state as soon as the core is halted, as OpenOCD does: a step halt otherwise keeps
+	 * EDECR.SS and EDSCR.INTdis set while halted, and memory access mode then fails on every access until the
+	 * next resume. halt_resume() sets them again for the next step.
+	 */
+	const uint32_t edecr = cortex_dbg_read32(target, CORTEXA_DBG_EDECR);
+	if (edecr & CORTEXA_DBG_EDECR_SINGLE_STEP)
+		cortex_dbg_write32(target, CORTEXA_DBG_EDECR, edecr & ~CORTEXA_DBG_EDECR_SINGLE_STEP);
+
 	/* Make sure halting debug is enabled (so breakpoints work) */
 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
 	priv->edscr |= CORTEXA_DBG_EDSCR_HALTING_DBG_ENABLE;
+	priv->edscr &= ~CORTEXA_DBG_EDSCR_INTERRUPT_DISABLE;
 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
 
-	/* Save the target core's registers as debugging operations clobber them */
-	cortexa_armv8_regs_save(target);
+	/*
+	 * Save the target core's registers as debugging operations clobber them. Only once per halt: halt_poll() is
+	 * called again while the core stays halted (attach after a scan, memory access), and by then x0 and x1 hold
+	 * our scratch values, which would be saved and later restored into the program.
+	 */
+	if (!(priv->core_status & CORTEXA_CORE_STATUS_REGS_SAVED)) {
+		cortexa_armv8_regs_save(target);
+		priv->core_status |= CORTEXA_CORE_STATUS_REGS_SAVED;
+	}
 
 	target_halt_reason_e reason = TARGET_HALT_FAULT;
 	/* Determine why we halted exactly from the Method Of Entry bits */
@@ -632,6 +664,7 @@ static void cortexa_armv8_halt_resume(target_s *const target, const bool step)
 
 	/* Restore the core's registers so the running program doesn't know we've been in there */
 	cortexa_armv8_regs_restore(target);
+	priv->core_status &= (uint8_t)~CORTEXA_CORE_STATUS_REGS_SAVED;
 
 	/* First ensure that halting events are enabled */
 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
@@ -711,7 +744,7 @@ static bool cortexa_armv8_attach(target_s *target)
 
 	/* Clear any stale breakpoints */
 	priv->base.breakpoints_mask = 0U;
-	for (size_t i = 0; i <= priv->base.breakpoints_available; ++i) {
+	for (size_t i = 0; i < priv->base.breakpoints_available; ++i) {
 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i), 0U);
 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i) + 4U, 0U);
 		cortex_dbg_write32(target, CORTEXA_DBG_BCR_EL1(i), 0U);
@@ -733,7 +766,7 @@ static void cortexa_armv8_detach(target_s *target)
 	const cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
 
 	/* Clear any set breakpoints */
-	for (size_t i = 0; i <= priv->base.breakpoints_available; ++i) {
+	for (size_t i = 0; i < priv->base.breakpoints_available; ++i) {
 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i), 0U);
 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i) + 4U, 0U);
 		cortex_dbg_write32(target, CORTEXA_DBG_BCR_EL1(i), 0U);
@@ -770,22 +803,45 @@ static bool cortexa_armv8_check_itr_err(target_s *const target)
 	return !(priv->edscr & CORTEXA_DBG_EDSCR_ERR);
 }
 
+/*
+ * Wait until the EDSCR bits in mask are all set (set == true) or all clear. Gives up after 250 ms, when the
+ * core is not halted or no longer answers: the loops this replaces spun forever then, and the probe hung.
+ * A wait for ITE also ends when the instruction failed (EDSCR.ERR), which the caller checks.
+ */
+static bool cortexa_armv8_edscr_wait(target_s *const target, const uint32_t mask, const bool set)
+{
+	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+	platform_timeout_s timeout;
+	platform_timeout_set(&timeout, 250);
+	while (((priv->edscr & mask) == mask) != set) {
+		if (mask == CORTEXA_DBG_EDSCR_ITE && (priv->edscr & CORTEXA_DBG_EDSCR_ERR))
+			return true;
+		if (platform_timeout_is_expired(&timeout)) {
+			DEBUG_ERROR("%s: timeout, EDSCR = 0x%08" PRIx32 " waiting for 0x%08" PRIx32 " %s\n", __func__, priv->edscr,
+				mask, set ? "set" : "clear");
+			priv->core_status |= CORTEXA_CORE_STATUS_ITR_ERR;
+			return false;
+		}
+		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	}
+	return true;
+}
+
 static void cortexa_armv8_dcc_write64(target_s *const target, const uint64_t value)
 {
 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
 
 	/* Poll for empty data */
 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
-	while (priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL)
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, false))
+		return;
 
 	/* In case of 64-bit, we need to read RX and then TX (yes, that's not a typo here) */
 	cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, value & UINT32_MAX);
 	cortex_dbg_write32(target, CORTEXA_DBG_DTRTX_EL0, value >> 32U);
 
 	/* Poll for the data to become ready in the DCC */
-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL))
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, true);
 }
 
 static void cortexa_armv8_dcc_write32(target_s *const target, const uint32_t value)
@@ -794,14 +850,13 @@ static void cortexa_armv8_dcc_write32(target_s *const target, const uint32_t val
 
 	/* Poll for empty data */
 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
-	while (priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL)
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, false))
+		return;
 
 	cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, value);
 
 	/* Poll for the data to become ready in the DCC */
-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL))
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, true);
 }
 
 static void cortexa_armv8_dcc_read64(target_s *target, uint64_t *const value)
@@ -809,8 +864,10 @@ static void cortexa_armv8_dcc_read64(target_s *target, uint64_t *const value)
 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
 
 	/* In case of no data, we wait */
-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_TX_FULL))
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_TX_FULL, true)) {
+		*value = 0;
+		return;
+	}
 
 	/* In case of 64-bit, we need to read TX and then RX (yes, that's not a typo here) */
 	const uint32_t low = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
@@ -825,8 +882,10 @@ static void cortexa_armv8_dcc_read32(target_s *const target, uint32_t *const val
 
 	/* In case of no data, we wait */
 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_TX_FULL))
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_TX_FULL, true)) {
+		*value = 0;
+		return;
+	}
 
 	*value = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
 }
@@ -834,15 +893,18 @@ static void cortexa_armv8_dcc_read32(target_s *const target, uint32_t *const val
 static bool cortexa_armv8_run_insn(target_s *const target, const uint32_t insn)
 {
 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
-	cortex_dbg_write32(target, CORTEXA_DBG_EDITR, insn);
 
-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_ITE))
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	/* Wait for the previous instruction: writing EDITR while ITE is clear is an overrun (EDSCR.ITO and ERR) */
+	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_ITE, true))
+		return false;
+
+	cortex_dbg_write32(target, CORTEXA_DBG_EDITR, insn);
 
 	/* Poll for the operation to be complete */
 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_ITE))
-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_ITE, true))
+		return false;
 
 	/* Check possible execution failures */
 	return cortexa_armv8_check_itr_err(target);
@@ -965,8 +1027,11 @@ static void cortexa_armv8_core_regs_save(target_s *const target)
 	cortexa_armv8_core_reg_read64(target, 32U, &priv->core_regs.pc);
 	cortexa_armv8_core_reg_read64(target, 33U, &priv->core_regs.spsr);
 
-	/* Adjust PC as it is given by the DLR register */
-	priv->core_regs.pc -= 0x4;
+	/*
+	 * DLR_EL0 holds the preferred restart address: the breakpointed instruction, or the next one after a halt
+	 * request or a step (DDI0487K §H2.4). It is the pc as it is, nothing to subtract: with "pc -= 4" GDB showed
+	 * the instruction before a breakpoint, and on resume that instruction ran a second time.
+	 */
 }
 
 static void cortexa_armv8_regs_save(target_s *const target)
@@ -1301,8 +1366,10 @@ static inline void cortexa_armv8_mem_restore_regs(target_s *const target, const 
 	if (!cortexa_armv8_check_itr_err(target) && priv->core_status & CORTEXA_CORE_STATUS_FAULT_CACHE_VALID) {
 		cortexa_armv8_priv_fault_state_s tmp;
 #ifndef DEBUG_WARN_IS_NOOP
+		const uint32_t failed_edscr = priv->edscr; /* before the fault state reads below replace it */
 		cortexa_armv8_mem_read_fault_state(target, &tmp);
-		DEBUG_WARN("%s: Failed at 0x%08" PRIx64 " (%08" PRIx64 ")\n", func, tmp.address, tmp.status);
+		DEBUG_WARN("%s: Failed at 0x%08" PRIx64 " (%08" PRIx64 "), EDSCR = 0x%08" PRIx32 ", EDECR = 0x%08" PRIx32 "\n",
+			func, tmp.address, tmp.status, failed_edscr, cortex_dbg_read32(target, CORTEXA_DBG_EDECR));
 #else
 		(void)func;
 #endif
@@ -1346,6 +1413,15 @@ static inline void cortexa_armv8_core_mem_read32(
 	/* 1.d Do dummy operation */
 	cortexa_armv8_run_insn(target, A64_MSR(A64_DBGDTR_EL0, 0U));
 
+	/*
+	 * Wait for the dummy value to reach DTRTX. ITE only says the instruction was taken; reading DTRTX in memory
+	 * access mode before TXfull is an underrun (EDSCR.TXU and ERR): the read returns the stale value (the address)
+	 * and the core ignores everything until the error is cleared.
+	 */
+	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_TX_FULL, true))
+		return;
+
 	/* 1.e Set memory access mode */
 	priv->edscr |= CORTEXA_DBG_EDSCR_MA;
 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
@@ -1363,6 +1439,9 @@ static inline void cortexa_armv8_core_mem_read32(
 
 	/* 3.b Read the last value */
 	dst[n - 1] = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
+
+	/* Refresh EDSCR so the caller's error check sees a fault or an underrun during the transfer */
+	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
 
 	/* We defer 3.c to the caller of this function */
 }
@@ -1450,8 +1529,13 @@ static void cortexa_armv8_mem_read(
 		priv->core_status |= CORTEXA_CORE_STATUS_FAULT_CACHE_VALID;
 	}
 
-	/* Clear any existing fault state */
+	/* Clear any existing fault state, in the core too: a sticky EDSCR.ERR left over would make it ignore us */
 	priv->core_status &= ~CORTEXA_CORE_STATUS_ITR_ERR;
+	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (priv->edscr & CORTEXA_DBG_EDSCR_ERR) {
+		cortex_dbg_write32(target, CORTEXA_DBG_EDRCR, CORTEXA_DBG_EDRCR_CLR_STICKY_ERR);
+		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	}
 
 	cortexa_armv8_core_mem_read(target, (uint8_t *)dest, src, len);
 
@@ -1509,11 +1593,14 @@ static inline void cortexa_armv8_core_mem_write32(
 	priv->edscr &= ~CORTEXA_DBG_EDSCR_MA;
 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
 
+	/* Refresh EDSCR so the caller's error check sees a fault during the transfer */
+	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+
 	/* We defer 3.b to the caller of this function */
 }
 
 static void cortexa_armv8_core_mem_write(
-	target_s *const target, target_addr_t dst, const uint8_t *const src, const size_t src_size)
+	target_s *const target, target_addr64_t dst, const uint8_t *const src, const size_t src_size)
 {
 	if (src_size == 0)
 		return;
@@ -1588,8 +1675,13 @@ static void cortexa_armv8_mem_write(
 		priv->core_status |= CORTEXA_CORE_STATUS_FAULT_CACHE_VALID;
 	}
 
-	/* Clear any existing fault state */
+	/* Clear any existing fault state, in the core too: a sticky EDSCR.ERR left over would make it ignore us */
 	priv->core_status &= ~CORTEXA_CORE_STATUS_ITR_ERR;
+	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	if (priv->edscr & CORTEXA_DBG_EDSCR_ERR) {
+		cortex_dbg_write32(target, CORTEXA_DBG_EDRCR, CORTEXA_DBG_EDRCR_CLR_STICKY_ERR);
+		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+	}
 
 	cortexa_armv8_core_mem_write(target, dest, (const uint8_t *)src, len);
 
@@ -1603,9 +1695,12 @@ static void cortexa_armv8_mem_write(
 static void cortexa_armv8_config_breakpoint(
 	target_s *const target, const size_t slot, const breakwatch_s *const breakwatch)
 {
-	/* Enable breakpoint on all exception levels (DDI0487K §D2.8.4, pg6165) */
+	/*
+	 * Enable breakpoint on EL2, EL1 and EL0 (DDI0487K §D2.8.4, pg6165): HMC=1, SSC=0b00, PMC=0b11.
+	 * PMC=0b10 matched EL0 only, so a breakpoint in a kernel never triggered.
+	 */
 	uint32_t control = CORTEXA_DBG_BCR_EL1_ENABLE | CORTEXA_DBG_BCR_EL1_TYPE_UNLINKED_INSN_MATCH |
-		CORTEXA_DBG_BCR_EL1_HIGH_MODE_CONTROL | CORTEXA_DBG_BCR_EL1_PRIV_MODE_CONTROL(2);
+		CORTEXA_DBG_BCR_EL1_HIGH_MODE_CONTROL | CORTEXA_DBG_BCR_EL1_PRIV_MODE_CONTROL(3);
 
 	if (breakwatch->size == 4)
 		control |= CORTEXA_DBG_BCR_EL1_BYTE_SELECT_ALL;
@@ -1643,8 +1738,8 @@ static void cortexa_armv8_config_watchpoint(
 {
 	const uint32_t byte_mask = ((1U << breakwatch->size) - 1U) << (breakwatch->addr & 3U);
 
-	/* Enable watchpoint on all exception levels (DDI0487K §D2.8.4, pg6165) */
-	const uint32_t control = CORTEXA_DBG_WCR_EL1_ENABLE | CORTEXA_DBG_WCR_EL1_PRIV_MODE_CONTROL(2) |
+	/* Enable watchpoint on EL2, EL1 and EL0, as for breakpoints: HMC=1, SSC=0b00, PAC=0b11 */
+	const uint32_t control = CORTEXA_DBG_WCR_EL1_ENABLE | CORTEXA_DBG_WCR_EL1_PRIV_MODE_CONTROL(3) |
 		CORTEXA_DBG_WCR_EL1_HIGH_MODE_CONTROL | cortexa_armv8_watchpoint_mode(breakwatch->type) |
 		CORTEXA_DBG_WCR_EL1_BYTE_SELECT(byte_mask);
 
@@ -1659,6 +1754,12 @@ static int cortexa_armv8_breakwatch_set(target_s *const target, breakwatch_s *co
 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
 
 	switch (breakwatch->type) {
+	/*
+	 * GDB's "break" asks for a software breakpoint. Turned down, GDB writes a BRK instruction into the program,
+	 * but in halting debug a BRK does not halt the core: it raises an exception in the target's own handler,
+	 * which crashes a kernel. Use a hardware breakpoint for it as well.
+	 */
+	case TARGET_BREAK_SOFT:
 	case TARGET_BREAK_HARD: {
 		/* First try and find a unused breakpoint slot */
 		size_t breakpoint = 0;
@@ -1712,6 +1813,7 @@ static int cortexa_armv8_breakwatch_clear(target_s *const target, breakwatch_s *
 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
 
 	switch (breakwatch->type) {
+	case TARGET_BREAK_SOFT:
 	case TARGET_BREAK_HARD: {
 		/* Clear the breakpoint slot this used */
 		const size_t breakpoint = breakwatch->reserved[0];

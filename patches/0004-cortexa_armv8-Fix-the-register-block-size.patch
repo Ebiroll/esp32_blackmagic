@@ -1,0 +1,24 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Fix the register block size
+
+regs_size was 31 * 8 bytes (x0-x30 only), but regs_read() and regs_write()
+use x0-x30, sp, pc and a 32-bit cpsr, 268 bytes, which is also what the
+target description tells GDB. The 'g' handler allocates regs_size bytes
+on the stack, so regs_read() wrote 20 bytes past the buffer and the reply
+was corrupt: GDB reported "Truncated register 0 in remote 'g' packet" or
+"Remote 'g' packet reply is too long" right after attach.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+index ac4a174..e7f7cbe 100644
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -491,7 +491,8 @@ bool cortexa_armv8_cti_probe(adiv5_access_port_s *const ap, const target_addr_t
+ 	target->regs_write = cortexa_armv8_regs_write;
+ 	target->reg_read = cortexa_armv8_reg_read;
+ 	target->reg_write = cortexa_armv8_reg_write;
+-	target->regs_size = sizeof(uint64_t) * CORTEXA_ARMV8_GENERAL_REG_COUNT;
++	/* x0-x30, sp and pc are 64-bit, cpsr 32-bit: the layout regs_read() and regs_write() use */
++	target->regs_size = sizeof(uint64_t) * (CORTEXA_ARMV8_GENERAL_REG_COUNT + 2U) + sizeof(uint32_t);
+ 
+ 	target->mem_read = cortexa_armv8_mem_read;
+ 	target->mem_write = cortexa_armv8_mem_write;

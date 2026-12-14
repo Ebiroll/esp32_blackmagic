@@ -104,7 +104,11 @@ static const arm_coresight_component_s arm_component_lut[] = {
 	{0x4c7, 0x00, 0, aa_nosupport, cidc_unknown, ARM_COMPONENT_STR("Cortex-M7 PPB", "(Cortex-M7 PPB ROM Table)")},
 	{0x4c8, 0x00, 0, aa_nosupport, cidc_unknown, ARM_COMPONENT_STR("Cortex-M7 ROM", "(Cortex-M7 ROM)")},
 	{0x000, 0x00, 0x0af7, aa_rom_table, cidc_dc, ARM_COMPONENT_STR("CoreSight ROM", "(ROM Table)")},
-	{0x906, 0x14, 0, aa_nosupport, cidc_unknown, ARM_COMPONENT_STR("CoreSight CTI", "(Cross Trigger)")},
+	/*
+	 * Generic CTI. ARMv8.0-A cores such as the Cortex-A72 use it as their per-core CTI, so hand it to the
+	 * ARMv8-A CTI probe, which only acts when the component just before it was an ARMv8-A debug unit.
+	 */
+	{0x906, 0x14, 0, aa_cti_armv8, cidc_unknown, ARM_COMPONENT_STR("CoreSight CTI", "(Cross Trigger)")},
 	{0x907, 0x21, 0, aa_nosupport, cidc_unknown, ARM_COMPONENT_STR("CoreSight ETB", "(Trace Buffer)")},
 	{0x908, 0x12, 0, aa_nosupport, cidc_unknown, ARM_COMPONENT_STR("CoreSight CSTF", "(Trace Funnel)")},
 	{0x910, 0x00, 0, aa_nosupport, cidc_unknown, ARM_COMPONENT_STR("CoreSight ETM9", "(Embedded Trace)")},
@@ -204,6 +208,14 @@ static const arm_coresight_component_s arm_component_lut[] = {
 	{0xd0b, 0x16, 0x2a16, aa_nosupport, cidc_unknown,
 		ARM_COMPONENT_STR("Cortex-A76 PMU", "(Performance Monitor Unit)")},
 	{0xd0b, 0x15, 0x8a15, aa_cortexa_armv8, cidc_dc, ARM_COMPONENT_STR("Cortex-A76", "(Debug Unit)")},
+
+	/*
+	 * Cortex-A72 (e.g. BCM2711, Raspberry Pi 4): ARMv8.0-A external debug (ARCHID 0x6a15), handled by the
+	 * same driver. Its CTI is the generic CoreSight CTI (0x906) above.
+	 */
+	{0xd08, 0x15, 0x6a15, aa_cortexa_armv8, cidc_dc, ARM_COMPONENT_STR("Cortex-A72", "(Debug Unit)")},
+	{0x9d8, 0x16, 0x2a16, aa_nosupport, cidc_unknown,
+		ARM_COMPONENT_STR("Cortex-A72 PMU", "(Performance Monitor Unit)")},
 
 	{0xfff, 0x00, 0, aa_end, cidc_unknown, ARM_COMPONENT_STR("end", "end")},
 };

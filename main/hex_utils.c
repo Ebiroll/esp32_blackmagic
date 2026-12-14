@@ -127,3 +127,22 @@ bool read_unum32(const char *input, const char **rest, uint32_t *val, char follo
 		*val = result;
 	return true;
 }
+
+bool read_unum64(const char *input, const char **rest, uint64_t *val, char follow, int base)
+{
+	char *end = NULL;
+	const uint64_t result = strtoull(input, &end, base);
+	if (end == NULL || end == input)
+		return false;
+	if (follow != READ_HEX_NO_FOLLOW) {
+		if (*end == follow)
+			end++;
+		else
+			return false;
+	}
+	if (rest)
+		*rest = end;
+	if (val)
+		*val = result;
+	return true;
+}

@@ -106,6 +106,9 @@ void cortex_read_cpuid(target_s *const target)
 	case CORTEX_A55:
 		target->core = "A55";
 		break;
+	case CORTEX_A72:
+		target->core = "A72";
+		break;
 	case CORTEX_A76:
 		target->core = "A76";
 		break;

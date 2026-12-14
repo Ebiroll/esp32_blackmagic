@@ -1,0 +1,37 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Match breakpoints and watchpoints at EL1
+
+Breakpoints and watchpoints were set up with HMC=1, SSC=0b00 and
+PMC/PAC=0b10, which matches EL0 only, although the comment says all
+exception levels. A hardware breakpoint in a kernel (EL1) therefore never
+triggered. Use PMC/PAC=0b11: EL2, EL1 and EL0.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -1626,9 +1626,12 @@
+ static void cortexa_armv8_config_breakpoint(
+ 	target_s *const target, const size_t slot, const breakwatch_s *const breakwatch)
+ {
+-	/* Enable breakpoint on all exception levels (DDI0487K §D2.8.4, pg6165) */
++	/*
++	 * Enable breakpoint on EL2, EL1 and EL0 (DDI0487K §D2.8.4, pg6165): HMC=1, SSC=0b00, PMC=0b11.
++	 * PMC=0b10 matched EL0 only, so a breakpoint in a kernel never triggered.
++	 */
+ 	uint32_t control = CORTEXA_DBG_BCR_EL1_ENABLE | CORTEXA_DBG_BCR_EL1_TYPE_UNLINKED_INSN_MATCH |
+-		CORTEXA_DBG_BCR_EL1_HIGH_MODE_CONTROL | CORTEXA_DBG_BCR_EL1_PRIV_MODE_CONTROL(2);
++		CORTEXA_DBG_BCR_EL1_HIGH_MODE_CONTROL | CORTEXA_DBG_BCR_EL1_PRIV_MODE_CONTROL(3);
+ 
+ 	if (breakwatch->size == 4)
+ 		control |= CORTEXA_DBG_BCR_EL1_BYTE_SELECT_ALL;
+@@ -1666,8 +1669,8 @@
+ {
+ 	const uint32_t byte_mask = ((1U << breakwatch->size) - 1U) << (breakwatch->addr & 3U);
+ 
+-	/* Enable watchpoint on all exception levels (DDI0487K §D2.8.4, pg6165) */
+-	const uint32_t control = CORTEXA_DBG_WCR_EL1_ENABLE | CORTEXA_DBG_WCR_EL1_PRIV_MODE_CONTROL(2) |
++	/* Enable watchpoint on EL2, EL1 and EL0, as for breakpoints: HMC=1, SSC=0b00, PAC=0b11 */
++	const uint32_t control = CORTEXA_DBG_WCR_EL1_ENABLE | CORTEXA_DBG_WCR_EL1_PRIV_MODE_CONTROL(3) |
+ 		CORTEXA_DBG_WCR_EL1_HIGH_MODE_CONTROL | cortexa_armv8_watchpoint_mode(breakwatch->type) |
+ 		CORTEXA_DBG_WCR_EL1_BYTE_SELECT(byte_mask);
+ 

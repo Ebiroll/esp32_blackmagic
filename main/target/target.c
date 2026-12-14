@@ -560,7 +560,7 @@ void target_set_heapinfo(target_s *target, target_addr_t heap_base, target_addr_
 }
 
 /* Break-/watchpoint functions */
-int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_addr_t addr, size_t len)
+int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_addr64_t addr, size_t len)
 {
 	breakwatch_s bw = {
 		.type = type,
@@ -589,7 +589,7 @@ int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_add
 	return ret;
 }
 
-int target_breakwatch_clear(target_s *target, target_breakwatch_e type, target_addr_t addr, size_t len)
+int target_breakwatch_clear(target_s *target, target_breakwatch_e type, target_addr64_t addr, size_t len)
 {
 	breakwatch_s *bwp = NULL;
 	breakwatch_s *bw;

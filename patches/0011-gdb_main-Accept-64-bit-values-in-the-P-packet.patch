@@ -1,0 +1,38 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] gdb_main: Accept 64-bit values in the P packet
+
+The P (write register) handler refused values longer than 4 bytes, so
+GDB could not change any register of an AArch64 core ("set $pc = ..."
+failed with "remote failure reply 'FF'"). Accept up to 8 bytes; the
+target's reg_write still checks the width of each register.
+---
+diff --git a/main/gdb_main.c b/main/gdb_main.c
+--- a/main/gdb_main.c
++++ b/main/gdb_main.c
+@@ -274,8 +274,8 @@
+ 			 * P packets are in the form P[reg]=<value> where [reg] is a hexadecimal-encoded register number
+ 			 * and <value> is a hexadecimal encoded value to write to the register. Seeing a register and
+ 			 * its value must be present, use tools like strtoul() and unhexify() to extract the value.
+-			 * For now we only support 32-bit targets which have registers the same width, so constrain
+-			 * the value buffer accordingly. If the `=` is missing it's an invalid packet.
++			 * Registers are at most 64 bits wide (AArch64), so constrain the value buffer accordingly.
++			 * If the `=` is missing it's an invalid packet.
+ 			 */
+ 			uint32_t reg;
+ 
+@@ -285,12 +285,12 @@
+ 				break;
+ 			}
+ 			const size_t value_length = strlen(rest) / 2U;
+-			/* If the value is bigger than 4 bytes report error */
+-			if (value_length > 4U) {
++			/* If the value is bigger than 8 bytes report error */
++			if (value_length > 8U) {
+ 				gdb_put_packet_error(0xffU);
+ 				break;
+ 			}
+-			uint8_t value[4] = {0};
++			uint8_t value[8] = {0};
+ 			unhexify(value, rest, value_length);
+ 			/* Finally, write the converted value to the target */
+ 			if (target_reg_write(cur_target, reg, value, sizeof(value)) != 0)

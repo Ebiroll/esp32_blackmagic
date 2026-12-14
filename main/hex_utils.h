@@ -42,10 +42,17 @@ static inline bool is_hex(const char x)
 #define READ_HEX_NO_FOLLOW '\xff'
 
 bool read_unum32(const char *input, const char **rest, uint32_t *val, char follow, int base);
+bool read_unum64(const char *input, const char **rest, uint64_t *val, char follow, int base);
 
 static inline bool read_hex32(const char *input, const char **rest, uint32_t *val, char follow)
 {
 	return read_unum32(input, rest, val, follow, 16);
+}
+
+/* For addresses: on a 32-bit probe read_hex32() saturates a 64-bit address at 0xffffffff */
+static inline bool read_hex64(const char *input, const char **rest, uint64_t *val, char follow)
+{
+	return read_unum64(input, rest, val, follow, 16);
 }
 
 static inline bool read_dec32(const char *input, const char **rest, uint32_t *val, char follow)

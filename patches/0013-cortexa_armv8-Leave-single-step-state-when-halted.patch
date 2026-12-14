@@ -1,0 +1,65 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Leave single-step state when halted
+
+* After a single step the core stayed halted with EDECR.SS and
+  EDSCR.INTdis still set until the next resume. In that state every
+  memory access through memory access mode failed with EDSCR.ERR (gdb:
+  "Cannot access memory" after stepi, on any address), while register
+  access still worked. Clear both as soon as the core is seen halted, as
+  OpenOCD does; halt_resume() sets them again for the next step.
+* Wait for EDSCR.ITE before writing EDITR: writing it while the previous
+  instruction still runs is an overrun (EDSCR.ITO) that sets ERR.
+* Print EDSCR and EDECR when a memory access fails, to tell a fault from
+  a debug channel error.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -575,9 +575,19 @@
+ 	/* Ensure the OS lock is cleared as a precaution */
+ 	cortexa_armv8_oslock_unlock(target);
+ 
++	/*
++	 * Leave single-step state as soon as the core is halted, as OpenOCD does: a step halt otherwise keeps
++	 * EDECR.SS and EDSCR.INTdis set while halted, and memory access mode then fails on every access until the
++	 * next resume. halt_resume() sets them again for the next step.
++	 */
++	const uint32_t edecr = cortex_dbg_read32(target, CORTEXA_DBG_EDECR);
++	if (edecr & CORTEXA_DBG_EDECR_SINGLE_STEP)
++		cortex_dbg_write32(target, CORTEXA_DBG_EDECR, edecr & ~CORTEXA_DBG_EDECR_SINGLE_STEP);
++
+ 	/* Make sure halting debug is enabled (so breakpoints work) */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+ 	priv->edscr |= CORTEXA_DBG_EDSCR_HALTING_DBG_ENABLE;
++	priv->edscr &= ~CORTEXA_DBG_EDSCR_INTERRUPT_DISABLE;
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
+ 
+ 	/*
+@@ -883,11 +893,14 @@
+ static bool cortexa_armv8_run_insn(target_s *const target, const uint32_t insn)
+ {
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+-	cortex_dbg_write32(target, CORTEXA_DBG_EDITR, insn);
+ 
++	/* Wait for the previous instruction: writing EDITR while ITE is clear is an overrun (EDSCR.ITO and ERR) */
++	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+ 	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_ITE, true))
+ 		return false;
+ 
++	cortex_dbg_write32(target, CORTEXA_DBG_EDITR, insn);
++
+ 	/* Poll for the operation to be complete */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+ 	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_ITE, true))
+@@ -1353,8 +1366,10 @@
+ 	if (!cortexa_armv8_check_itr_err(target) && priv->core_status & CORTEXA_CORE_STATUS_FAULT_CACHE_VALID) {
+ 		cortexa_armv8_priv_fault_state_s tmp;
+ #ifndef DEBUG_WARN_IS_NOOP
++		const uint32_t failed_edscr = priv->edscr; /* before the fault state reads below replace it */
+ 		cortexa_armv8_mem_read_fault_state(target, &tmp);
+-		DEBUG_WARN("%s: Failed at 0x%08" PRIx64 " (%08" PRIx64 ")\n", func, tmp.address, tmp.status);
++		DEBUG_WARN("%s: Failed at 0x%08" PRIx64 " (%08" PRIx64 "), EDSCR = 0x%08" PRIx32 ", EDECR = 0x%08" PRIx32 "\n",
++			func, tmp.address, tmp.status, failed_edscr, cortex_dbg_read32(target, CORTEXA_DBG_EDECR));
+ #else
+ 		(void)func;
+ #endif

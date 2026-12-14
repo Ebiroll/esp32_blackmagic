@@ -1,0 +1,92 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Fix memory access mode races and 64-bit writes
+
+* After the dummy "MSR DBGDTR_EL0, X0" the driver set memory access mode
+  and read DTRTX without waiting for TXfull. If the value was not there
+  yet the read was an underrun (EDSCR.TXU and ERR): it returned the stale
+  value (the address) as data, and with ERR set the core ignored every
+  following instruction. Seen after a single step: "x/i $pc" returned the
+  address, then every access failed until the next resume. Wait for
+  TXfull first.
+* Read EDSCR again after a memory access mode transfer, so the caller's
+  error check sees a fault or an underrun instead of returning bad data.
+* Clear a sticky EDSCR.ERR left over from earlier at the start of a
+  memory access.
+* cortexa_armv8_core_mem_write() took a 32-bit address, so writes to
+  64-bit addresses went to the low 32 bits.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -1398,6 +1398,15 @@
+ 	/* 1.d Do dummy operation */
+ 	cortexa_armv8_run_insn(target, A64_MSR(A64_DBGDTR_EL0, 0U));
+ 
++	/*
++	 * Wait for the dummy value to reach DTRTX. ITE only says the instruction was taken; reading DTRTX in memory
++	 * access mode before TXfull is an underrun (EDSCR.TXU and ERR): the read returns the stale value (the address)
++	 * and the core ignores everything until the error is cleared.
++	 */
++	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_TX_FULL, true))
++		return;
++
+ 	/* 1.e Set memory access mode */
+ 	priv->edscr |= CORTEXA_DBG_EDSCR_MA;
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
+@@ -1416,6 +1425,9 @@
+ 	/* 3.b Read the last value */
+ 	dst[n - 1] = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
+ 
++	/* Refresh EDSCR so the caller's error check sees a fault or an underrun during the transfer */
++	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++
+ 	/* We defer 3.c to the caller of this function */
+ }
+ 
+@@ -1502,8 +1514,13 @@
+ 		priv->core_status |= CORTEXA_CORE_STATUS_FAULT_CACHE_VALID;
+ 	}
+ 
+-	/* Clear any existing fault state */
++	/* Clear any existing fault state, in the core too: a sticky EDSCR.ERR left over would make it ignore us */
+ 	priv->core_status &= ~CORTEXA_CORE_STATUS_ITR_ERR;
++	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (priv->edscr & CORTEXA_DBG_EDSCR_ERR) {
++		cortex_dbg_write32(target, CORTEXA_DBG_EDRCR, CORTEXA_DBG_EDRCR_CLR_STICKY_ERR);
++		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	}
+ 
+ 	cortexa_armv8_core_mem_read(target, (uint8_t *)dest, src, len);
+ 
+@@ -1561,11 +1578,14 @@
+ 	priv->edscr &= ~CORTEXA_DBG_EDSCR_MA;
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
+ 
++	/* Refresh EDSCR so the caller's error check sees a fault during the transfer */
++	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++
+ 	/* We defer 3.b to the caller of this function */
+ }
+ 
+ static void cortexa_armv8_core_mem_write(
+-	target_s *const target, target_addr_t dst, const uint8_t *const src, const size_t src_size)
++	target_s *const target, target_addr64_t dst, const uint8_t *const src, const size_t src_size)
+ {
+ 	if (src_size == 0)
+ 		return;
+@@ -1640,8 +1660,13 @@
+ 		priv->core_status |= CORTEXA_CORE_STATUS_FAULT_CACHE_VALID;
+ 	}
+ 
+-	/* Clear any existing fault state */
++	/* Clear any existing fault state, in the core too: a sticky EDSCR.ERR left over would make it ignore us */
+ 	priv->core_status &= ~CORTEXA_CORE_STATUS_ITR_ERR;
++	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (priv->edscr & CORTEXA_DBG_EDSCR_ERR) {
++		cortex_dbg_write32(target, CORTEXA_DBG_EDRCR, CORTEXA_DBG_EDRCR_CLR_STICKY_ERR);
++		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	}
+ 
+ 	cortexa_armv8_core_mem_write(target, dest, (const uint8_t *)src, len);
+ 
