@@ -4,6 +4,7 @@
  * Copyright (C) 2011  Black Sphere Technologies Ltd.
  * Written by Gareth McMullin <gareth@blacksphere.co.nz>
  * Copyright (C) 2022  1bitsquared - Rachel Mant <git@dragonmux.network>
+ * Modified by LAK132
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,18 +23,22 @@
 #include "general.h"
 #include "jtag_scan.h"
 #include "adiv5.h"
+#include "riscv_debug.h"
+#include "icepick.h"
+#include "lattice_ecp5.h"
+#include "lattice_isp_clock.h"
 #include "jtag_devs.h"
 
 const jtag_dev_descr_s dev_descr[] = {
 	{
 		.idcode = 0x0ba00477U,
 		.idmask = 0x0fff0fffU,
-#ifdef ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 		.descr = "ADIv5 JTAG-DP port.",
 #endif
 		.handler = adiv5_jtag_dp_handler,
 	},
-#ifdef ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 	{
 		.idcode = 0x00000477U,
 		.idmask = 0x00000fffU,
@@ -99,16 +104,300 @@ const jtag_dev_descr_s dev_descr[] = {
 		.idmask = 0xffffffffU,
 		.descr = "NPX: LPC11C24.",
 	},
-	{
-		.idcode = 0x4ba00477U,
-		.idmask = 0xffffffffU,
-		.descr = "NXP: LPC17xx family.",
-	},
 #endif
+#ifdef CONFIG_XILINX
+	{
+		.idcode = 0x1396d093U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx XCVU440.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 18U,
+				.ir_value = 0x11451U,
+			},
+	},
+	{
+		.idcode = 0x0484a093U,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx, 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04af2093U,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 12-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 12U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x036d9093U,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 22-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 22U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x036db093U,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 38-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 38U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x0396d093U,
+		.idmask = 0x0fffdfffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 18-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 18U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x03931093U,
+		.idmask = 0x0fffdfffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 18-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 18U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04b79093U,
+		.idmask = 0x0fffbfffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 18-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 18U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04ac0033U,
+		.idmask = 0x0fff9fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x0380d093U,
+		.idmask = 0x0feddfffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 12-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 12U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04600093U,
+		.idmask = 0x0fe53fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 12-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 12U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04b21093U,
+		.idmask = 0x0ffa1fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 12-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 12U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04b01093U,
+		.idmask = 0x0ffa1fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 18-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 18U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04b01093U,
+		.idmask = 0x0ff81fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 18-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 18U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04b01093U,
+		.idmask = 0x0ff09fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 24-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 24U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04d00093U,
+		.idmask = 0x0ffc0fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 21-bit OR 14-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 21U, // Not ideal but *shrug*
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x03681093U,
+		.idmask = 0x0ff81fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 24-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04c00093U,
+		.idmask = 0x0fe88fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 28-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 28U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x03800093U,
+		.idmask = 0x0fe80fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x03636093U,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 0x35U,
+			},
+	},
+	{
+		.idcode = 0x03600093U,
+		.idmask = 0x0fe00fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 0x11U,
+			},
+	},
+	{
+		.idcode = 0x04c00093U,
+		.idmask = 0x0fe00fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04a00093U,
+		.idmask = 0x0fe00fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 6-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 6U,
+				.ir_value = 1U,
+			},
+	},
+	{
+		.idcode = 0x04600093U,
+		.idmask = 0x0fe00fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Xilinx 12-bit IR.",
+#endif
+		.ir_quirks =
+			{
+				.ir_length = 12U,
+				.ir_value = 1U,
+			},
+	},
 	{
 		.idcode = 0x00000093U,
 		.idmask = 0x00000fffU,
-#ifdef ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 		.descr = "Xilinx.",
 #endif
 		.ir_quirks =
@@ -117,12 +406,183 @@ const jtag_dev_descr_s dev_descr[] = {
 				.ir_value = 1U,
 			},
 	},
-#ifdef ENABLE_DEBUG
+#endif
+#ifdef CONFIG_RISCV
 	{
-		.idcode = 0x0000063dU,
-		.idmask = 0x00000fffU,
-		.descr = "Xambala: RVDBG013.",
+		.idcode = 0x0000563dU,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Andes Tech RISC-V DTM.",
+#endif
+		.handler = riscv_jtag_dtm_handler,
 	},
+	{
+		.idcode = 0x00307a6dU,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "Nuclei Systems RISC-V DTM.",
+		.handler = riscv_jtag_dtm_handler,
+	},
+	{
+		.idcode = 0x00005c25U,
+		.idmask = 0x0fffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "RISC-V debug v0.13.",
+#endif
+#endif
+		.handler = riscv_jtag_dtm_handler,
+		.ir_quirks =
+			{
+				.ir_length = 5,
+				.ir_value = 0x0005U,
+			},
+	},
+#endif // CONFIG_RISCV
+#if defined(CONFIG_CORTEXAR) && defined(CONFIG_TI_ICEPICK)
+	{
+		.idcode = 0x0b90002fU,
+		.idmask = 0x0ff00fffU,
+#if ENABLE_DEBUG == 1
+		.descr = "TI ICEPick.",
+#endif
+		.handler = icepick_router_handler,
+	},
+#endif
+#ifdef CONFIG_LATTICE
+	{
+		.idcode = 0x00190043U,
+		.idmask = 0x0fffefffU,
+#if ENABLE_DEBUG == 1
+		.descr = "ispCLOCK",
+#endif
+		.handler = lattice_isp_clock_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x21111043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5U-12",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x41111043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5U-25",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x41112043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5U-45",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x41113043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5U-85",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x01111043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5UM-25",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x01112043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5UM-45",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x01113043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5UM-85",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x81111043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5UM5G-25",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x81112043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5UM5G-45",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+	{
+		.idcode = 0x81113043U,
+		.idmask = 0xffffffffU,
+#if ENABLE_DEBUG == 1
+		.descr = "LFE5UM5G-85",
+#endif
+		.handler = lattice_ecp5_handler,
+		.ir_quirks =
+			{
+				.ir_length = BMD_QUIRK_IGNORE_IR_VALUE(8U),
+			},
+	},
+#endif
+#if ENABLE_DEBUG == 1
 	{
 		.idcode = 0x000007a3U,
 		.idmask = 0x00000fffU,
@@ -149,16 +609,11 @@ const jtag_dev_descr_s dev_descr[] = {
 		.idmask = 0xffffffffU,
 		.descr = "BCM2835.",
 	},
-	{
-		.idcode = 0x4ba00477U,
-		.idmask = 0xffffffffU,
-		.descr = "BCM2836.",
-	},
 #endif
 	{
 		.idcode = 0U,
 		.idmask = 0U,
-#ifdef ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 		.descr = "Unknown",
 #endif
 	},

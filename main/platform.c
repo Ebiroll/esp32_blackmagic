@@ -17,99 +17,132 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+
+/* ESP32 implementation of the Black Magic Debug platform interface */
+
 #include "general.h"
-#include "gdb_if.h"
-#include "version.h"
+#include "platform.h"
+#include "gdb_packet.h"
+#include "target_internal.h"
+#include "serialno.h"
 
-#include "gdb_packet.h"
-#include "gdb_main.h"
-#include "target.h"
-#include "exception.h"
-#include "gdb_packet.h"
-#include "morse.h"
 #include "driver/gpio.h"
-
-#include <assert.h>
-#include <sys/time.h>
-#include <sys/unistd.h>
-#include <esp_timer.h>
+#include "esp_mac.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "platform.h"
 
-//#include <dhcpserver.h>
-
-//#define ACCESS_POINT_MODE
-#define AP_SSID	 "blackmagic"
-#define AP_PSK	 "blackmagic"
-
-//static char pbuf[GDB_PACKET_BUFFER_SIZE + 1U] __attribute__((aligned(8)));
-
-
-//  | (1<<TMS_PIN) | (1<<TDI_PIN) | (1<<TDO_PIN) | (1<<TCK_PIN)
-#define GPIO_OUTPUT_PIN_SEL  ((1<<SWCLK_PIN) | (1<<SWDIO_PIN))
+#define GPIO_OUTPUT_PIN_SEL ((1ULL << SWCLK_PIN) | (1ULL << SWDIO_PIN))
 
 uint32_t target_clk_divider = 0;
 
-void pins_init() {
+char serial_no[DFU_SERIAL_LENGTH];
 
-    gpio_config_t io_conf;
-    //disable interrupt
-    io_conf.intr_type = GPIO_INTR_DISABLE;
-    //set as output mode
-    io_conf.mode = GPIO_MODE_OUTPUT;
-    //bit mask of the pins that you want to set,e.g.GPIO15/17
-    io_conf.pin_bit_mask = GPIO_OUTPUT_PIN_SEL;
-    //disable pull-down mode
-    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    //disable pull-up mode
-    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-    //configure GPIO with the given settings
-    gpio_config(&io_conf);
-}
+/* Implemented in stm32flash/ */
+void scan_uart_boot_mode(void);
+void send_to_uart(int argc, const char **argv);
 
-void platform_init()
+static bool cmd_uart_scan(target_s *target, int argc, const char **argv);
+static bool cmd_uart_send(target_s *target, int argc, const char **argv);
+
+const command_s platform_cmd_list[] = {
+	{"uart_scan", cmd_uart_scan, "STM32 scan of the UART boot loader on the SWO pin, target must be in boot mode"},
+	{"uart_send", cmd_uart_send, "Send bytes on the SWO dummy TX pin"},
+	{NULL, NULL, NULL},
+};
+
+static bool cmd_uart_scan(target_s *target, int argc, const char **argv)
 {
-
-	pins_init();
-
+	(void)target;
+	(void)argc;
+	(void)argv;
+	scan_uart_boot_mode();
+	return true;
 }
 
+static bool cmd_uart_send(target_s *target, int argc, const char **argv)
+{
+	(void)target;
+	if (argc < 2) {
+		gdb_out("usage: monitor uart_send <text>\n");
+		return false;
+	}
+	send_to_uart(argc, argv);
+	gdb_outf("Sending: %s\n", argv[1]);
+	platform_delay(500);
+	return true;
+}
+
+void read_serial_number(void)
+{
+	uint8_t mac[6] = {0};
+	esp_read_mac(mac, ESP_MAC_WIFI_STA);
+	snprintf(serial_no, sizeof(serial_no), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4],
+		mac[5]);
+}
+
+static void pins_init(void)
+{
+	const gpio_config_t io_conf = {
+		.intr_type = GPIO_INTR_DISABLE,
+		.mode = GPIO_MODE_OUTPUT,
+		.pin_bit_mask = GPIO_OUTPUT_PIN_SEL,
+		.pull_down_en = GPIO_PULLDOWN_DISABLE,
+		.pull_up_en = GPIO_PULLUP_DISABLE,
+	};
+	gpio_config(&io_conf);
+
+	/* JTAG: TDI is driven by us, TDO comes from the target (TMS/TCK are the SWD pins) */
+	const gpio_config_t tdi_conf = {
+		.intr_type = GPIO_INTR_DISABLE,
+		.mode = GPIO_MODE_OUTPUT,
+		.pin_bit_mask = 1ULL << TDI_PIN,
+	};
+	gpio_config(&tdi_conf);
+	const gpio_config_t tdo_conf = {
+		.intr_type = GPIO_INTR_DISABLE,
+		.mode = GPIO_MODE_INPUT,
+		.pin_bit_mask = 1ULL << TDO_PIN,
+		.pull_up_en = GPIO_PULLUP_ENABLE,
+	};
+	gpio_config(&tdo_conf);
+}
+
+void platform_init(void)
+{
+	read_serial_number();
+	pins_init();
+}
 
 void platform_nrst_set_val(bool assert)
 {
-	//gpio_set_val(NRST_PORT, NRST_PIN, !assert);
+	/* nRST is not wired up on the ESP32 boards yet */
+	(void)assert;
 }
 
 bool platform_nrst_get_val(void)
 {
-	return (gpio_get(NRST_PORT, NRST_PIN)) ? false : true;
+	return gpio_get(NRST_PORT, NRST_PIN) ? false : true;
 }
-
-void platform_srst_set_val(bool assert)
-{
-	(void)assert;
-}
-
-bool platform_srst_get_val(void) { return false; }
 
 const char *platform_target_voltage(void)
 {
-	return "not supported on this platform.";
+	return "Unknown";
+}
+
+uint32_t platform_target_voltage_sense(void)
+{
+	return 0;
 }
 
 uint32_t platform_time_ms(void)
 {
-	//return xTaskGetTickCount() / portTICK_PERIOD_MS;
-	int64_t time_milli=esp_timer_get_time()/1000;
-	return((uint32_t)time_milli);
+	return (uint32_t)(esp_timer_get_time() / 1000);
 }
-
-#define vTaskDelayMs(ms)	vTaskDelay((ms)/portTICK_PERIOD_MS)
 
 void platform_delay(uint32_t ms)
 {
-	vTaskDelayMs(ms);
+	vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
 int platform_hwversion(void)
@@ -122,92 +155,44 @@ void platform_target_clk_output_enable(bool enable)
 	(void)enable;
 }
 
-
 void platform_max_frequency_set(const uint32_t frequency)
 {
+	(void)frequency;
 }
 
 uint32_t platform_max_frequency_get(void)
 {
-	uint32_t result = 0;
-	//uint32_t result = rcc_ahb_frequency;
-	//result /= USED_SWD_CYCLES + CYCLES_PER_CNT * target_clk_divider;
-	return result;
+	return FREQ_FIXED;
 }
 
-
-/* This is a transplanted main() from main.c */
-void main_task(void *parameters)
+/* There is no SPI Flash programming interface on this probe */
+bool platform_spi_init(const spi_bus_e bus)
 {
-	(void) parameters;
-
-	platform_init();
-
-	while (true) {
-
-		volatile struct exception e;
-		TRY_CATCH(e, EXCEPTION_ALL) {
-  			    char* pbuf=gdb_packet_buffer();
-			    SET_IDLE_STATE(true);
-				size_t size = gdb_getpacket(pbuf, GDB_PACKET_BUFFER_SIZE);
-				// If port closed and target detached, stay idle				
-				if (pbuf[0] != '\x04' || cur_target)
-					SET_IDLE_STATE(false);
-				gdb_main(pbuf, GDB_PACKET_BUFFER_SIZE, size);
-			}
-		if (e.type) {
-			gdb_putpacketz("EFF");
-			target_list_free();
-			morse("TARGET LOST.", 1);
-		}
-	}
-
-	/* Should never get here */
+	(void)bus;
+	return false;
 }
 
-void user_init(void)
+bool platform_spi_deinit(const spi_bus_e bus)
 {
+	(void)bus;
+	return false;
+}
 
-#if 0
-	uart_set_baud(0, 460800);
-	printf("SDK version:%s\n", sdk_system_get_sdk_version());
+bool platform_spi_chip_select(const uint8_t device_select)
+{
+	(void)device_select;
+	return false;
+}
 
-#ifndef ACCESS_POINT_MODE
-	struct sdk_station_config config = {
-		.ssid = WIFI_SSID,
-		.password = WIFI_PASS,
-	};
+uint8_t platform_spi_xfer(const spi_bus_e bus, const uint8_t value)
+{
+	(void)bus;
+	return value;
+}
 
-	sdk_wifi_set_opmode(STATION_MODE);
-	sdk_wifi_station_set_config(&config);
-#else
-
-	/* required to call wifi_set_opmode before station_set_config */
-	sdk_wifi_set_opmode(SOFTAP_MODE);
-
-	struct ip_info ap_ip;
-	IP4_ADDR(&ap_ip.ip, 172, 16, 0, 1);
-	IP4_ADDR(&ap_ip.gw, 0, 0, 0, 0);
-	IP4_ADDR(&ap_ip.netmask, 255, 255, 0, 0);
-	sdk_wifi_set_ip_info(1, &ap_ip);
-
-	struct sdk_softap_config ap_config = {
-		.ssid = AP_SSID,
-		.ssid_hidden = 0,
-		.channel = 3,
-		.ssid_len = strlen(AP_SSID),
-		.authmode = AUTH_OPEN, //AUTH_WPA_WPA2_PSK,
-		.password = AP_PSK,
-		.max_connection = 3,
-		.beacon_interval = 100,
-	};
-	sdk_wifi_softap_set_config(&ap_config);
-
-	ip_addr_t first_client_ip;
-	IP4_ADDR(&first_client_ip, 172, 16, 0, 2);
-	dhcpserver_start(&first_client_ip, 4);
-
-#endif
-#endif
-	xTaskCreate(&main_task, "main", 4*256, NULL, 2, NULL);
+/* Semihosting/RTT output to the probe's stdout, goes to the ESP32 console */
+void debug_serial_send_stdout(const uint8_t *const data, const size_t len)
+{
+	fwrite(data, 1, len, stdout);
+	fflush(stdout);
 }

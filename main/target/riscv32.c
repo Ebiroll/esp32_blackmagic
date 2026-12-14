@@ -40,11 +40,6 @@
 #include "gdb_packet.h"
 #include "adiv5.h"
 
-typedef struct riscv32_regs {
-	uint32_t gprs[32];
-	uint32_t pc;
-} riscv32_regs_s;
-
 /* This defines a match trigger that's for an address or data location */
 #define RV32_MATCH_ADDR_DATA_TRIGGER 0x20000000U
 /* A dmode of 1 restricts the writability of the trigger to debug mode only */
@@ -68,30 +63,42 @@ typedef struct riscv32_regs {
 #define RV32_MATCH_BEFORE 0x00000000U
 #define RV32_MATCH_AFTER  0x00040000U
 
-static ssize_t riscv32_reg_read(target_s *target, const uint32_t c, void *data, const size_t max);
-static ssize_t riscv32_reg_write(target_s *const target, const uint32_t c, const void *data, const size_t max);
+/* Uncompressed instruction encodings for progbuf-based memory access */
+#define RV_LOAD_BYTE  0x00000003U
+#define RV_LOAD_HALF  0x00001003U
+#define RV_LOAD_WORD  0x00002003U
+#define RV_STORE_BYTE 0x00000023U
+#define RV_STORE_HALF 0x00001023U
+#define RV_STORE_WORD 0x00002023U
+/* Only GPR A0 & A1 are used for source/destination (and saved-restored) */
+#define RV_RS1_A0 0x00050000U
+#define RV_RS2_A1 0x00b00000U
+#define RV_RD_A0  0x00000500U
+#define RV_RD_A1  0x00000580U
+/* RV32I opcodes: load word/half/byte from address pointed-by a0 into a1 */
+#define RV_LW_A1_A0 (RV_LOAD_WORD | RV_RD_A1 | RV_RS1_A0) // 0x00052583U // lw a1, 0(a0)
+#define RV_LH_A1_A0 (RV_LOAD_HALF | RV_RD_A1 | RV_RS1_A0) // 0x00051583U // lh a1, 0(a0)
+#define RV_LB_A1_A0 (RV_LOAD_BYTE | RV_RD_A1 | RV_RS1_A0) // 0x00050583U // lb a1, 0(a0)
+/* RV32I opcodes: store word/half/byte from a1 into address pointed-by a0 */
+#define RV_SW_A1_A0 (RV_STORE_WORD | RV_RS2_A1 | RV_RS1_A0) // 0x00b52023U // sw a1, 0(a0)
+#define RV_SH_A1_A0 (RV_STORE_HALF | RV_RS2_A1 | RV_RS1_A0) // 0x00b51023U // sh a1, 0(a0)
+#define RV_SB_A1_A0 (RV_STORE_BYTE | RV_RS2_A1 | RV_RS1_A0) // 0x00b50023U // sb a1, 0(a0)
+
+static size_t riscv32_reg_read(target_s *target, uint32_t reg, void *data, size_t max);
+static size_t riscv32_reg_write(target_s *target, uint32_t reg, const void *data, size_t max);
 static void riscv32_regs_read(target_s *target, void *data);
 static void riscv32_regs_write(target_s *target, const void *data);
-static void riscv32_mem_read(target_s *target, void *dest, target_addr_t src, size_t len);
-static void riscv32_mem_write(target_s *target, target_addr_t dest, const void *src, size_t len);
 
 static int riscv32_breakwatch_set(target_s *target, breakwatch_s *breakwatch);
 static int riscv32_breakwatch_clear(target_s *target, breakwatch_s *breakwatch);
 
-#define STRINGIFY(x) #x
-#define PROBR(x)                                  \
-	do {                                          \
-		DEBUG_INFO("Calling " STRINGIFY(x) "\n"); \
-		if ((x)(target))                          \
-			return true;                          \
-	} while (0)
-
 bool riscv32_probe(target_s *const target)
 {
+	/* 'E' base ISA has 16 GPRs + PC, 'I' base ISA has 32 GPRs + PC */
+	riscv_hart_s *const hart = riscv_hart_struct(target);
+	target->regs_size = ((hart->extensions & RV_ISA_EXT_EMBEDDED ? 16U : 32U) + 1U) * sizeof(uint32_t);
+
 	/* Finish setting up the target structure with generic rv32 functions */
-	target->core = "rv32";
-	/* Provide the length of a suitable registers structure */
-	target->regs_size = sizeof(riscv32_regs_s);
 	target->regs_read = riscv32_regs_read;
 	target->regs_write = riscv32_regs_write;
 	target->reg_write = riscv32_reg_write;
@@ -103,22 +110,32 @@ bool riscv32_probe(target_s *const target)
 	target->breakwatch_clear = riscv32_breakwatch_clear;
 
 	switch (target->designer_code) {
-	case JEP106_MANUFACTURER_RV_GIGADEVICE:
-		//PROBR(gd32vf1_probe);
+	case JEP106_MANUFACTURER_ANDES:
+		PROBE(gd32vf1_probe);
+		PROBE(hpm_xpi_probe);
 		break;
 	case JEP106_MANUFACTURER_ESPRESSIF:
-		PROBR(esp32c3_probe);
+		PROBE(esp32c3_probe);
 		break;
-	case NOT_JEP106_MANUFACTURER_WCH:
-		//PROBR(ch32vx_probe);
+	case JEP106_MANUFACTURER_NUCLEI:
+		PROBE(gd32vw5_probe);
+		break;
+	case JEP106_MANUFACTURER_RASPBERRY:
+		PROBE(rp2350_probe);
+		break;
+	case JEP106_MANUFACTURER_WCH:
+		PROBE(ch32v003x_probe);
+		PROBE(ch32vx_probe);
+		break;
+	default:
 		break;
 	}
-#if PC_HOSTED == 0
+
+#if CONFIG_BMDA == 0
 	gdb_outf("Please report unknown device with Designer 0x%x\n", target->designer_code);
 #else
 	DEBUG_WARN("Please report unknown device with Designer 0x%x\n", target->designer_code);
 #endif
-#undef PROBE
 	return false;
 }
 
@@ -126,41 +143,42 @@ static void riscv32_regs_read(target_s *const target, void *const data)
 {
 	/* Grab the hart structure and figure out how many registers need reading out */
 	riscv_hart_s *const hart = riscv_hart_struct(target);
-	riscv32_regs_s *const regs = (riscv32_regs_s *)data;
+	uint32_t *const regs = (uint32_t *)data;
 	const size_t gprs_count = hart->extensions & RV_ISA_EXT_EMBEDDED ? 16U : 32U;
 	/* Loop through reading out the GPRs */
 	for (size_t gpr = 0; gpr < gprs_count; ++gpr) {
 		// TODO: handle when this fails..
-		riscv_csr_read(hart, RV_GPR_BASE + gpr, &regs->gprs[gpr]);
+		riscv_csr_read(hart, RV_GPR_BASE + gpr, &regs[gpr]);
 	}
 	/* Special access to grab the program counter that would be executed on resuming the hart */
-	riscv_csr_read(hart, RV_DPC, &regs->pc);
+	riscv_csr_read(hart, RV_DPC, &regs[gprs_count]);
 }
 
 static void riscv32_regs_write(target_s *const target, const void *const data)
 {
 	/* Grab the hart structure and figure out how many registers need reading out */
 	riscv_hart_s *const hart = riscv_hart_struct(target);
-	riscv32_regs_s *const regs = (riscv32_regs_s *)data;
+	const uint32_t *const regs = (const uint32_t *)data;
 	const size_t gprs_count = hart->extensions & RV_ISA_EXT_EMBEDDED ? 16U : 32U;
 	/* Loop through writing out the GPRs, except for the first which is always 0 */
 	for (size_t gpr = 1; gpr < gprs_count; ++gpr) {
 		// TODO: handle when this fails..
-		riscv_csr_write(hart, RV_GPR_BASE + gpr, &regs->gprs[gpr]);
+		riscv_csr_write(hart, RV_GPR_BASE + gpr, &regs[gpr]);
 	}
 	/* Special access to poke in the program counter that will be executed on resuming the hart */
-	riscv_csr_write(hart, RV_DPC, &regs->pc);
+	riscv_csr_write(hart, RV_DPC, &regs[gprs_count]);
 }
 
-static inline ssize_t riscv32_bool_to_4(const bool ret)
+static inline size_t riscv32_bool_to_4(const bool ret)
 {
-	return ret ? 4 : -1;
+	return ret ? 4U : 0U;
 }
 
-static ssize_t riscv32_reg_read(target_s *target, const uint32_t reg, void *data, const size_t max)
+static size_t riscv32_reg_read(target_s *target, const uint32_t reg, void *data, const size_t max)
 {
-	if (max != 4)
-		return -1;
+	/* We may be called with a buffer larger then necessary, so only error if there is too little space */
+	if (max < 4)
+		return 0;
 	/* Grab the hart structure  */
 	riscv_hart_s *const hart = riscv_hart_struct(target);
 	if (reg < 32)
@@ -169,13 +187,22 @@ static ssize_t riscv32_reg_read(target_s *target, const uint32_t reg, void *data
 		return riscv32_bool_to_4(riscv_csr_read(hart, RV_DPC, data));
 	if (reg >= RV_CSR_GDB_OFFSET)
 		return riscv32_bool_to_4(riscv_csr_read(hart, reg - RV_CSR_GDB_OFFSET, data));
-	return -1;
+	/* GDB register numbers between 69 and 127 don't map to anything */
+	if (reg >= RV_FPU_GDB_CSR_OFFSET + 3U)
+		return 0;
+	/* GDB registers 66..68 map to FPU CSR 0x001..0x003 */
+	if (reg >= RV_FPU_GDB_CSR_OFFSET)
+		return riscv32_bool_to_4(riscv_csr_read(hart, RV_FP_CTRL_BASE + reg - RV_FPU_GDB_CSR_OFFSET, data));
+	/* GDB registers 33..65 map to FPU GPR 0x1020..0x1033 */
+	if (reg >= RV_FPU_GDB_OFFSET)
+		return riscv32_bool_to_4(riscv_csr_read(hart, RV_FP_BASE + reg - RV_FPU_GDB_OFFSET, data));
+	return 0;
 }
 
-static ssize_t riscv32_reg_write(target_s *const target, const uint32_t reg, const void *data, const size_t max)
+static size_t riscv32_reg_write(target_s *const target, const uint32_t reg, const void *data, const size_t max)
 {
 	if (max != 4)
-		return -1;
+		return 0;
 	/* Grab the hart structure  */
 	riscv_hart_s *const hart = riscv_hart_struct(target);
 	if (reg < 32)
@@ -184,7 +211,13 @@ static ssize_t riscv32_reg_write(target_s *const target, const uint32_t reg, con
 		return riscv32_bool_to_4(riscv_csr_write(hart, RV_DPC, data));
 	if (reg >= RV_CSR_GDB_OFFSET)
 		return riscv32_bool_to_4(riscv_csr_write(hart, reg - RV_CSR_GDB_OFFSET, data));
-	return -1;
+	if (reg >= RV_FPU_GDB_CSR_OFFSET + 3U)
+		return 0;
+	if (reg >= RV_FPU_GDB_CSR_OFFSET)
+		return riscv32_bool_to_4(riscv_csr_write(hart, RV_FP_CTRL_BASE + reg - RV_FPU_GDB_CSR_OFFSET, data));
+	if (reg >= RV_FPU_GDB_OFFSET)
+		return riscv32_bool_to_4(riscv_csr_write(hart, RV_FP_BASE + reg - RV_FPU_GDB_OFFSET, data));
+	return 0;
 }
 
 /* Takes in data from abstract command arg0 and, based on the access width, unpacks it to dest */
@@ -203,6 +236,8 @@ void riscv32_unpack_data(void *const dest, const uint32_t data, const uint8_t ac
 	}
 	case RV_MEM_ACCESS_32_BIT:
 		memcpy(dest, &data, sizeof(data));
+		break;
+	default:
 		break;
 	}
 }
@@ -226,6 +261,8 @@ uint32_t riscv32_pack_data(const void *const src, const uint8_t access_width)
 		memcpy(&value, src, sizeof(value));
 		return value;
 	}
+	default:
+		break;
 	}
 	return 0;
 }
@@ -233,7 +270,7 @@ uint32_t riscv32_pack_data(const void *const src, const uint8_t access_width)
 static void riscv32_abstract_mem_read(
 	riscv_hart_s *const hart, void *const dest, const target_addr_t src, const size_t len)
 {
-	/* Figure out the maxmial width of access to perform, up to the bitness of the target */
+	/* Figure out the maximal width of access to perform, up to the bitness of the target */
 	const uint8_t access_width = riscv_mem_access_width(hart, src, len);
 	const uint8_t access_length = 1U << access_width;
 	/* Build the access command */
@@ -297,7 +334,6 @@ static void riscv_sysbus_check(riscv_hart_s *const hart)
 static void riscv32_sysbus_mem_native_read(riscv_hart_s *const hart, void *const dest, const target_addr_t src,
 	const size_t len, const uint8_t access_width, const uint8_t access_length)
 {
-	DEBUG_TARGET("%s: %zu byte read at %08" PRIx32 " in %u byte blocks\n", __func__, len, src, access_length);
 	/* Build the access command */
 	const uint32_t command = ((uint32_t)access_width << RV_SYSBUS_MEM_ACCESS_SHIFT) | RV_SYSBUS_MEM_READ_ON_ADDR |
 		(access_length < len ? RV_SYSBUS_MEM_ADDR_POST_INC | RV_SYSBUS_MEM_READ_ON_DATA : 0U);
@@ -331,29 +367,42 @@ static void riscv32_sysbus_mem_native_read(riscv_hart_s *const hart, void *const
 }
 
 static void riscv32_sysbus_mem_adjusted_read(riscv_hart_s *const hart, void *const dest, const target_addr_t src,
-	const uint8_t access_width, const uint8_t native_access_width, const uint8_t access_length)
+	const uint8_t access_length, const uint8_t access_width, const uint8_t native_access_length)
 {
-	DEBUG_PROBE("%s: %u read for %u bytes\n", __func__, access_length, 1U << access_width);
-	const target_addr_t alignment = ~(access_length - 1U);
+	const target_addr_t alignment = ~(native_access_length - 1U);
 	/*
 	 * On a 32-bit target the only possible widths are 8- 16- and 32-bit, so after the adjustment loop,
 	 * there are only and exactly 2 possible cases to handle here: 16- and 32-bit access.
 	 */
-	switch (native_access_width) {
+	switch (access_width) {
 	case RV_MEM_ACCESS_16_BIT: {
 		uint16_t value = 0;
+		/* Run the 16-bit native read, storing the result in `value` */
 		riscv32_sysbus_mem_native_read(
-			hart, &value, src & alignment, access_length, RV_MEM_ACCESS_16_BIT, access_length);
-		adiv5_unpack_data(dest, src & 1U, value, access_width);
+			hart, &value, src & alignment, native_access_length, RV_MEM_ACCESS_16_BIT, native_access_length);
+		/* Having completed the read, unpack the data (we only care about a single byte in the access) */
+		adiv5_unpack_data(dest, src, value, ALIGN_8BIT);
 		break;
 	}
 	case RV_MEM_ACCESS_32_BIT: {
 		uint32_t value = 0;
+		/* Run the 32-bit native read, storing the result in `value` */
 		riscv32_sysbus_mem_native_read(
-			hart, &value, src & alignment, access_length, RV_MEM_ACCESS_32_BIT, access_length);
-		adiv5_unpack_data(dest, src & 3U, value, access_width);
+			hart, &value, src & alignment, native_access_length, RV_MEM_ACCESS_32_BIT, native_access_length);
+
+		char *data = (char *)dest;
+		/* Figure out from the access length the initial unpack and adjustment */
+		const uint8_t adjustment = access_length & (uint8_t)~1U;
+		/* Having completed the read, unpack the first part of the data (two bytes) */
+		if (adjustment)
+			data = (char *)adiv5_unpack_data(data, src, value, ALIGN_16BIT);
+		/* Now unpack the remaining byte if necessary */
+		if (access_length & 1U)
+			adiv5_unpack_data(data, src + adjustment, value, ALIGN_8BIT);
 		break;
 	}
+	default:
+		break;
 	}
 }
 
@@ -375,16 +424,25 @@ static void riscv32_sysbus_mem_read(
 		++native_access_width;
 	const uint8_t native_access_length = (uint8_t)(1U << native_access_width);
 
+	/* Figure out how much the length is getting adjusted by in the first read to make it aligned */
+	const target_addr_t length_adjustment = src & (native_access_length - 1U);
+	/*
+	 * Having done this, figure out how long the resulting read actually is so we can fill enough of the
+	 * destination buffer with a single read
+	 */
+	const uint8_t read_length =
+		len + length_adjustment <= native_access_length ? len : native_access_length - length_adjustment;
+
 	/* Do the initial adjusted access */
 	size_t remainder = len;
 	target_addr_t address = src;
 	uint8_t *data = (uint8_t *)dest;
-	riscv32_sysbus_mem_adjusted_read(hart, data, address, access_width, native_access_width, native_access_length);
+	riscv32_sysbus_mem_adjusted_read(hart, data, address, read_length, native_access_width, native_access_length);
 
 	/* After doing the initial access, adjust the location of the next and do any follow-up accesses required */
-	remainder -= access_length;
-	address += access_length;
-	data += access_length;
+	remainder -= read_length;
+	address += read_length;
+	data += read_length;
 
 	/*
 	 * Now we're aligned to the wider access width, do another set of reads if there's
@@ -401,13 +459,12 @@ static void riscv32_sysbus_mem_read(
 
 	/* If there's any data left to read, do another adjusted access to grab it */
 	if (remainder)
-		riscv32_sysbus_mem_adjusted_read(hart, data, address, access_width, native_access_width, native_access_length);
+		riscv32_sysbus_mem_adjusted_read(hart, data, address, remainder, native_access_width, native_access_length);
 }
 
 static void riscv32_sysbus_mem_native_write(riscv_hart_s *const hart, const target_addr_t dest, const void *const src,
 	const size_t len, const uint8_t access_width, const uint8_t access_length)
 {
-	DEBUG_TARGET("%s: %zu byte write at %08" PRIx32 " in %u byte blocks\n", __func__, len, dest, access_length);
 	/* Build the access command */
 	const uint32_t command = ((uint32_t)access_width << RV_SYSBUS_MEM_ACCESS_SHIFT) |
 		(access_length < len ? RV_SYSBUS_MEM_ADDR_POST_INC : 0U);
@@ -436,10 +493,9 @@ static void riscv32_sysbus_mem_native_write(riscv_hart_s *const hart, const targ
 }
 
 static void riscv32_sysbus_mem_adjusted_write(riscv_hart_s *const hart, const target_addr_t dest, const void *const src,
-	const uint8_t access_width, const uint8_t native_access_width, const uint8_t access_length)
+	const uint8_t access_length, const uint8_t access_width, const uint8_t native_access_length)
 {
-	DEBUG_PROBE("%s: %u write for %u bytes\n", __func__, access_length, 1U << access_width);
-	const target_addr_t alignment = ~(access_length - 1U);
+	const target_addr_t alignment = ~(native_access_length - 1U);
 	/*
 	 * On a 32-bit target the only possible widths are 8- 16- and 32-bit, so after the adjustment loop,
 	 * there are only and exactly 2 possible cases to handle here: 16- and 32-bit access.
@@ -447,33 +503,47 @@ static void riscv32_sysbus_mem_adjusted_write(riscv_hart_s *const hart, const ta
 	 * wider access primitive, we first have to read back what's at the target aligned location, replace
 	 * the correct set of bits in the target value, then write the new combined value back
 	 */
-	switch (native_access_width) {
+	switch (access_width) {
 	case RV_MEM_ACCESS_16_BIT: {
 		uint16_t value = 0;
 		/* Start by reading 16 bits */
 		riscv32_sysbus_mem_native_read(
-			hart, &value, dest & alignment, access_length, RV_MEM_ACCESS_16_BIT, access_length);
+			hart, &value, dest & alignment, native_access_length, RV_MEM_ACCESS_16_BIT, native_access_length);
 		/* Now replace the part to write (must be done on the widened version of the value) */
 		uint32_t widened_value = value;
-		adiv5_pack_data(dest & 1U, src, &widened_value, access_width);
+		/*
+		 * Note that to get here we're doing a 2 byte access for 1 byte so we only care about a single byte
+		 * replacement. We also have to constrain the replacement to only happen in the lower 16 bits.
+		 */
+		adiv5_pack_data(dest & ~2U, src, &widened_value, ALIGN_8BIT);
 		value = (uint16_t)widened_value;
 		/* And finally write the new value back */
 		riscv32_sysbus_mem_native_write(
-			hart, dest & alignment, &value, access_length, RV_MEM_ACCESS_16_BIT, access_length);
+			hart, dest & alignment, &value, native_access_length, RV_MEM_ACCESS_16_BIT, native_access_length);
 		break;
 	}
 	case RV_MEM_ACCESS_32_BIT: {
 		uint32_t value = 0;
 		/* Start by reading 32 bits */
 		riscv32_sysbus_mem_native_read(
-			hart, &value, dest & alignment, access_length, RV_MEM_ACCESS_32_BIT, access_length);
+			hart, &value, dest & alignment, native_access_length, RV_MEM_ACCESS_32_BIT, native_access_length);
+
 		/* Now replace the part to write */
-		adiv5_pack_data(dest & 3U, src, &value, access_width);
+		const char *data = (const char *)src;
+		/* Figure out from the access length the initial pack and adjustment */
+		const uint8_t adjustment = access_length & (uint8_t)~1U;
+		if (adjustment)
+			data = (const char *)adiv5_pack_data(dest, data, &value, ALIGN_16BIT);
+		/* Now pack the remaining byte if necessary */
+		if (access_length & 1)
+			adiv5_pack_data(dest + adjustment, data, &value, ALIGN_8BIT);
 		/* And finally write the new value back */
 		riscv32_sysbus_mem_native_write(
-			hart, dest & alignment, &value, access_length, RV_MEM_ACCESS_32_BIT, access_length);
+			hart, dest & alignment, &value, native_access_length, RV_MEM_ACCESS_32_BIT, native_access_length);
 		break;
 	}
+	default:
+		break;
 	}
 }
 
@@ -495,16 +565,25 @@ static void riscv32_sysbus_mem_write(
 		++native_access_width;
 	const uint8_t native_access_length = (uint8_t)(1U << native_access_width);
 
+	/* Figure out how much the length is getting adjusted by in the first write to make it aligned */
+	const target_addr_t length_adjustment = dest & (native_access_length - 1U);
+	/*
+	 * Having done this, figure out how long the resulting write actually is so we can fill enough of the
+	 * destination buffer with a single write
+	 */
+	const uint8_t write_length =
+		len + length_adjustment <= native_access_length ? len : native_access_length - length_adjustment;
+
 	/* Do the initial adjusted access */
 	size_t remainder = len;
 	target_addr_t address = dest;
 	const uint8_t *data = (const uint8_t *)src;
-	riscv32_sysbus_mem_adjusted_write(hart, address, data, access_width, native_access_width, native_access_length);
+	riscv32_sysbus_mem_adjusted_write(hart, address, data, write_length, native_access_width, native_access_length);
 
 	/* After doing the initial access, adjust the location of the next and do any follow-up accesses required */
-	remainder -= access_length;
-	address += access_length;
-	data += access_length;
+	remainder -= write_length;
+	address += write_length;
+	data += write_length;
 
 	/*
 	 * Now we're aligned to the wider access width, do another set of writes if there's
@@ -521,40 +600,193 @@ static void riscv32_sysbus_mem_write(
 
 	/* If there's any data left to write, do another adjusted access to perform it */
 	if (remainder)
-		riscv32_sysbus_mem_adjusted_write(hart, address, data, access_width, native_access_width, native_access_length);
+		riscv32_sysbus_mem_adjusted_write(hart, address, data, remainder, native_access_width, native_access_length);
 }
 
-static void riscv32_mem_read(target_s *const target, void *const dest, const target_addr_t src, const size_t len)
+static void riscv32_progbuf_mem_read(
+	riscv_hart_s *const hart, void *const dest, const target_addr_t src, const size_t len)
 {
-	DEBUG_TARGET("Performing %zu byte read of %08" PRIx32 "\n", len, src);
+	/* Figure out the maximal width of access to perform, up to the bitness of the target */
+	const uint8_t access_width = riscv_mem_access_width(hart, src, len);
+	const uint8_t access_length = 1U << access_width;
+
+	uint32_t progbuf_read = RV_LOAD_BYTE;
+	switch (access_width) {
+	case RV_MEM_ACCESS_8_BIT:
+		progbuf_read = RV_LB_A1_A0;
+		break;
+	case RV_MEM_ACCESS_16_BIT:
+		progbuf_read = RV_LH_A1_A0;
+		break;
+	case RV_MEM_ACCESS_32_BIT:
+		progbuf_read = RV_LW_A1_A0;
+		break;
+	default:
+		return;
+	}
+	/* Fill the program buffer */
+	if (!riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE, progbuf_read))
+		return;
+	/* Append literal ebreak (if impebreak is not reached) */
+	if (hart->progbuf_size > 1U) {
+		if (!riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE + 1U, RV_EBREAK))
+			return;
+	}
+
+	uint32_t a0_save = 0;
+	uint32_t a1_save = 0;
+	riscv_csr_read(hart, RV_GPR_A0, &a0_save);
+	riscv_csr_read(hart, RV_GPR_A1, &a1_save);
+
+	uint8_t *const data = (uint8_t *)dest;
+	for (size_t offset = 0; offset < len; offset += access_length) {
+		/* Write the source address to DATA0 */
+		if (!riscv_dm_write(hart->dbg_module, RV_DM_DATA0, src + offset))
+			break;
+		/* Copy the source address from DATA0 to GPR A0 and launch the progbuf postexec */
+		bool result = riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
+			RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_WRITE | RV_REG_XFER | RV_ABST_POSTEXEC | RV_REG_ACCESS_32_BIT |
+				RV_GPR_A0);
+		/* Wait for both the register write and progbuf execution to complete */
+		result &= riscv_command_wait_complete(hart);
+		if (!result)
+			break;
+		uint32_t value = 0;
+		result = riscv_csr_read(hart, RV_GPR_A1, &value);
+		if (!result)
+			break;
+		riscv32_unpack_data(data + offset, value, access_width);
+	}
+
+	riscv_csr_write(hart, RV_GPR_A0, &a0_save);
+	riscv_csr_write(hart, RV_GPR_A1, &a1_save);
+}
+
+static void riscv32_progbuf_mem_write(
+	riscv_hart_s *const hart, const target_addr_t dest, const void *const src, const size_t len)
+{
+	/* Figure out the maxmial width of access to perform, up to the bitness of the target */
+	const uint8_t access_width = riscv_mem_access_width(hart, dest, len);
+	const uint8_t access_length = 1U << access_width;
+
+	uint32_t progbuf_write = RV_STORE_BYTE;
+	switch (access_width) {
+	case RV_MEM_ACCESS_8_BIT:
+		progbuf_write = RV_SB_A1_A0;
+		break;
+	case RV_MEM_ACCESS_16_BIT:
+		progbuf_write = RV_SH_A1_A0;
+		break;
+	case RV_MEM_ACCESS_32_BIT:
+		progbuf_write = RV_SW_A1_A0;
+		break;
+	default:
+		return;
+	}
+	/* Fill the program buffer */
+	if (!riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE, progbuf_write))
+		return;
+	/* Append literal ebreak (if impebreak is not reached) */
+	if (hart->progbuf_size > 1U) {
+		if (!riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE + 1U, RV_EBREAK))
+			return;
+	}
+
+	uint32_t a0_save = 0;
+	uint32_t a1_save = 0;
+	riscv_csr_read(hart, RV_GPR_A0, &a0_save);
+	riscv_csr_read(hart, RV_GPR_A1, &a1_save);
+
+	const uint8_t *const data = (const uint8_t *)src;
+	for (size_t offset = 0; offset < len; offset += access_length) {
+		/* Prepare the destination address in GPR A0 */
+		const uint32_t dest_a0 = dest + offset;
+		if (!riscv_csr_write(hart, RV_GPR_A0, &dest_a0))
+			break;
+
+		/* Pack the data to write into GPR A1 */
+		uint32_t value = riscv32_pack_data(data + offset, access_width);
+		if (!riscv_dm_write(hart->dbg_module, RV_DM_DATA0, value))
+			break;
+		/* Copy the write value from DATA0 to GPR A1 and launch the progbuf postexec */
+		bool result = riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
+			RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_WRITE | RV_REG_XFER | RV_ABST_POSTEXEC | RV_REG_ACCESS_32_BIT |
+				RV_GPR_A1);
+		result &= riscv_command_wait_complete(hart);
+		if (!result)
+			break;
+	}
+
+	riscv_csr_write(hart, RV_GPR_A0, &a0_save);
+	riscv_csr_write(hart, RV_GPR_A1, &a1_save);
+}
+
+void riscv32_mem_read(target_s *const target, void *const dest, const target_addr64_t src, const size_t len)
+{
+	/* If we're asked to do a 0-byte read, do nothing */
+	if (!len) {
+		DEBUG_PROTO("%s: @ %08" PRIx32 " len %zu\n", __func__, (uint32_t)src, len);
+		return;
+	}
+
+	riscv_hart_s *const hart = riscv_hart_struct(target);
+	if (hart->flags & RV_HART_FLAG_MEMORY_SYSBUS)
+		riscv32_sysbus_mem_read(hart, dest, src, len);
+	else if (hart->flags & RV_HART_FLAG_MEMORY_PROGBUF)
+		riscv32_progbuf_mem_read(hart, dest, src, len);
+	else
+		riscv32_abstract_mem_read(hart, dest, src, len);
+
+#if ENABLE_DEBUG
+	DEBUG_PROTO("%s: @ %08" PRIx32 " len %zu:", __func__, (uint32_t)src, len);
+#ifndef DEBUG_PROTO_IS_NOOP
+	const uint8_t *const data = (const uint8_t *)dest;
+#endif
+	for (size_t offset = 0; offset < len; ++offset) {
+		if (offset == 16U)
+			break;
+		DEBUG_PROTO(" %02x", data[offset]);
+	}
+	if (len > 16U)
+		DEBUG_PROTO(" ...");
+	DEBUG_PROTO("\n");
+#endif
+}
+
+void riscv32_mem_write(target_s *const target, const target_addr64_t dest, const void *const src, const size_t len)
+{
+#if ENABLE_DEBUG
+	DEBUG_PROTO("%s: @ %" PRIx32 " len %zu:", __func__, (uint32_t)dest, len);
+#ifndef DEBUG_PROTO_IS_NOOP
+	const uint8_t *const data = (const uint8_t *)src;
+#endif
+	for (size_t offset = 0; offset < len; ++offset) {
+		if (offset == 16U)
+			break;
+		DEBUG_PROTO(" %02x", data[offset]);
+	}
+	if (len > 16U)
+		DEBUG_PROTO(" ...");
+	DEBUG_PROTO("\n");
+#endif
 	/* If we're asked to do a 0-byte read, do nothing */
 	if (!len)
 		return;
 
 	riscv_hart_s *const hart = riscv_hart_struct(target);
 	if (hart->flags & RV_HART_FLAG_MEMORY_SYSBUS)
-		return riscv32_sysbus_mem_read(hart, dest, src, len);
-	return riscv32_abstract_mem_read(hart, dest, src, len);
-}
-
-static void riscv32_mem_write(target_s *const target, const target_addr_t dest, const void *const src, const size_t len)
-{
-	DEBUG_TARGET("Performing %zu byte write of %08" PRIx32 "\n", len, dest);
-	/* If we're asked to do a 0-byte read, do nothing */
-	if (!len)
-		return;
-
-	riscv_hart_s *const hart = riscv_hart_struct(target);
-	if (hart->flags & RV_HART_FLAG_MEMORY_SYSBUS)
-		return riscv32_sysbus_mem_write(hart, dest, src, len);
-	return riscv32_abstract_mem_write(hart, dest, src, len);
+		riscv32_sysbus_mem_write(hart, dest, src, len);
+	else if (hart->flags & RV_HART_FLAG_MEMORY_PROGBUF)
+		riscv32_progbuf_mem_write(hart, dest, src, len);
+	else
+		riscv32_abstract_mem_write(hart, dest, src, len);
 }
 
 /*
  * The following can be used as a key for understanding the various return results from the breakwatch functions:
  * 0 -> success
  * 1 -> not supported
- * -1 -> an error occured
+ * -1 -> an error occurred
  */
 
 static int riscv32_breakwatch_set(target_s *const target, breakwatch_s *const breakwatch)

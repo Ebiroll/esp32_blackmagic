@@ -1,0 +1,8 @@
+# ESP32-C3-DevKitC-02 (ESP32-C3-WROOM-02), used together with sdkconfig.defaults:
+#   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;configs/esp32-c3-devkitc-02.defaults" build
+CONFIG_BMP_BOARD_C3_DEVKITC_02=y
+
+# Early DevKitC-02 boards have chip revision v0.2. ESP-IDF's default minimum is
+# v0.3, which makes the bootloader refuse to start (or the app crash) on them.
+# Builds for v0.2 also run on newer chips.
+CONFIG_ESP32C3_REV_MIN_2=y

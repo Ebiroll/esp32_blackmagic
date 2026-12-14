@@ -1,0 +1,33 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Use hardware breakpoints for GDB's "break"
+
+GDB's "break" sends Z0 (software breakpoint). The driver did not support
+it, so GDB wrote a BRK instruction into the target's memory instead. In
+halting debug a BRK does not halt the core; it raises a debug exception
+handled by the target itself, so a breakpoint in a kernel crashed it.
+Handle Z0 with a hardware breakpoint slot, as for Z1.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -1711,6 +1711,12 @@
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 
+ 	switch (breakwatch->type) {
++	/*
++	 * GDB's "break" asks for a software breakpoint. Turned down, GDB writes a BRK instruction into the program,
++	 * but in halting debug a BRK does not halt the core: it raises an exception in the target's own handler,
++	 * which crashes a kernel. Use a hardware breakpoint for it as well.
++	 */
++	case TARGET_BREAK_SOFT:
+ 	case TARGET_BREAK_HARD: {
+ 		/* First try and find a unused breakpoint slot */
+ 		size_t breakpoint = 0;
+@@ -1764,6 +1770,7 @@
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 
+ 	switch (breakwatch->type) {
++	case TARGET_BREAK_SOFT:
+ 	case TARGET_BREAK_HARD: {
+ 		/* Clear the breakpoint slot this used */
+ 		const size_t breakpoint = breakwatch->reserved[0];

@@ -18,101 +18,100 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#ifndef __PLATFORM_H
-#define __PLATFORM_H
+/* ESP32 platform definitions for Black Magic Debug */
 
-#undef PRIx32
-#define PRIx32 "x"
+#ifndef PLATFORM_H
+#define PLATFORM_H
 
-#undef SCNx32
-#define SCNx32 "x"
-
-#define NO_USB_PLEASE
-
-#define SET_RUN_STATE(state)
-#define SET_IDLE_STATE(state)
-#define SET_ERROR_STATE(state)
-#define DEBUG(x, ...) do { ; } while (0)
-//#define DEBUG printf
-
+#include "sdkconfig.h"
 #include "timing.h"
 #include "driver/gpio.h"
 #include <freertos/FreeRTOS.h>
 
-#define BOARD_IDENT "Black Magic Probe (esp32), (Firmware 0.2)"
+#define PLATFORM_IDENT "(ESP32) "
 
-#define TMS_SET_MODE() do { } while (0)
+/* Custom monitor commands (uart_scan, uart_send) are in platform.c */
+#define PLATFORM_HAS_CUSTOM_COMMANDS
 
-#if 1
-// No ports on the ESP32
-#define TDI_PORT  0
+/* "monitor wifi [SSID,password]" shows or changes the WiFi settings, see wifi.c */
+#define PLATFORM_HAS_WIFI
+const char *platform_wifi_state(int argc, const char **argv);
 
-// https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/peripherals/gpio.html
+/* SWO is received with a UART (NRZ encoding), see swo_uart.c */
+#define PLATFORM_HAS_SWO
+#define SWO_ENCODING 2
 
-#define TMS_PIN (8) // On wroover module, pin 17  is PSRAM clock
-#define TDI_PIN (11) // 
-#define TDO_PIN (9) // 
-#define TCK_PIN (10) // 
-#endif
+/* Length of the serial_no string, see serialno.h */
+#define DFU_SERIAL_LENGTH 13
 
-// Good pins for tes ESP32C3-devkit-m
-#define SWDIO_PIN  (8)
-#define SWCLK_PIN  (10)
+#define SET_RUN_STATE(state)   ((void)(state))
+#define SET_IDLE_STATE(state)  ((void)(state))
+#define SET_ERROR_STATE(state) ((void)(state))
 
-// Good pins for tes ESP32C3-devkit-c-02
-//#define SWDIO_PIN  (6)
-//TMS_PIN
-//#define SWCLK_PIN  (7)
-
-
-
-#define NRST_PORT 0
-#define NRST_PIN  (22)
-
-
-// On the ESP32 we dont have the PORTS (unlike stm32), this is dummy value to keep things similar as other platforms
-#define SWCLK_PORT  0
-#define SWDIO_PORT  0
-
-/* These are used for input JTAG 
-2 	MTDO / GPIO15 	TDO
-3 	MTDI / GPIO12 	TDI
-4 	MTCK / GPIO13 	TCK
-5 	MTMS / GPIO14 	TMS
-*/
-#define PLATFORM_IDENT "(ESP32C3)"
-#define PLATFORM_HAS_TRACESWO 1
-#define TRACESWO_PROTOCOL  2
-
-#define TRACESWO_PIN 6
-// Workaround for driver
-#define TRACESWO_DUMMY_TX 4
-
-
-#define gpio_set_val(port, pin, value) do {	\
-		if (pin>38) printf("__FUNCTION__%d",pin);  \
-		gpio_set_level(pin, value);		\
-		/*sdk_os_delay_us(2);	*/	\
-	} while (0);
-
-#define gpio_set(port, pin) gpio_set_val(port, pin, 1)
-#define gpio_clear(port, pin) gpio_set_val(port, pin, 0)
-#define gpio_get(port, pin) gpio_get_level(pin)
-
-// TODO https://esp-idf.readthedocs.io/en/v2.0/api/peripherals/gpio.html#_CPPv216gpio_pull_mode_t
-// GPIO_FLOATING
-// 		gpio_enable(SWDIO_PIN, GPIO_INPUT);	
-#define SWDIO_MODE_FLOAT() do {			\
-		gpio_set_direction(SWDIO_PIN, GPIO_MODE_INPUT);		\
-		gpio_set_pull_mode(SWDIO_PIN, GPIO_FLOATING);		\
-	} while (0)
-
- //gpio_enable(SWDIO_PIN, GPIO_OUTPUT);		
-
-#define SWDIO_MODE_DRIVE() do {				\
-           gpio_set_direction(SWDIO_PIN, GPIO_MODE_OUTPUT);		\
-	} while (0)
-
-//#define PLATFORM_HAS_DEBUG 1
+#ifndef ENABLE_DEBUG
 #define ENABLE_DEBUG 1
 #endif
+
+/*
+ * Pin assignment, set in menuconfig ("Black Magic Probe" -> "Debug pins")
+ * https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html
+ *
+ * The ESP32 has no GPIO ports (unlike the STM32), the *_PORT values are dummies
+ * so the common bit-banging code can be used unchanged.
+ */
+#define TMS_PORT 0
+#define TDI_PORT 0
+#define TDO_PORT 0
+#define TCK_PORT 0
+
+#define TMS_PIN CONFIG_BMP_PIN_SWDIO
+#define TDI_PIN CONFIG_BMP_PIN_TDI
+#define TDO_PIN CONFIG_BMP_PIN_TDO
+#define TCK_PIN CONFIG_BMP_PIN_SWCLK
+
+#define SWDIO_PIN CONFIG_BMP_PIN_SWDIO
+#define SWCLK_PIN CONFIG_BMP_PIN_SWCLK
+
+#define SWDIO_PORT    0
+#define SWCLK_PORT    0
+#define SWDIO_IN_PORT SWDIO_PORT
+#define SWDIO_IN_PIN  SWDIO_PIN
+
+#define NRST_PORT 0
+#define NRST_PIN  CONFIG_BMP_PIN_NRST
+
+/* SWO input, also used by the stm32flash UART boot loader commands */
+#define SWO_PIN CONFIG_BMP_PIN_SWO
+/* The UART driver needs a TX pin as well */
+#define SWO_DUMMY_TX_PIN CONFIG_BMP_PIN_SWO_DUMMY_TX
+
+#define gpio_set_val(port, pin, value) \
+	do {                               \
+		(void)(port);                  \
+		gpio_set_level(pin, value);    \
+	} while (0)
+
+#define gpio_set(port, pin)   gpio_set_val(port, pin, 1)
+#define gpio_clear(port, pin) gpio_set_val(port, pin, 0)
+#define gpio_get(port, pin)   gpio_get_level(pin)
+
+#define TMS_SET_MODE() \
+	do {               \
+	} while (0)
+
+#define SWDIO_MODE_FLOAT()                                \
+	do {                                                  \
+		gpio_set_direction(SWDIO_PIN, GPIO_MODE_INPUT);   \
+		gpio_set_pull_mode(SWDIO_PIN, GPIO_FLOATING);     \
+	} while (0)
+
+#define SWDIO_MODE_DRIVE()                                \
+	do {                                                  \
+		gpio_set_direction(SWDIO_PIN, GPIO_MODE_OUTPUT);  \
+	} while (0)
+
+/* Called by main.c to hand the accepted/listening GDB sockets to gdb_if.c */
+void set_gdb_socket(int socket);
+void set_gdb_listen(int socket);
+
+#endif /* PLATFORM_H */

@@ -1,7 +1,7 @@
 /*
  * This file is part of the Black Magic Debug project.
  *
- * Copyright (C) 2023 1BitSquared <info@1bitsquared.com>
+ * Copyright (C) 2023-2024 1BitSquared <info@1bitsquared.com>
  * Written by Rachel Mant <git@dragonmux.network>
  * All rights reserved.
  *
@@ -36,6 +36,8 @@
 #include "target_internal.h"
 #include "gdb_reg.h"
 #include "riscv_debug.h"
+#include "buffer_utils.h"
+#include "semihosting.h"
 
 #include <assert.h>
 
@@ -53,31 +55,37 @@
 #define RV_DM_STATUS  0x11U
 #define RV_DM_NEXT_DM 0x1dU
 
-#define RV_DM_CTRL_ACTIVE          0x00000001U
+#define RV_DM_CTRL_ACTIVE          (1U << 0U)
+#define RV_DM_CTRL_SYSTEM_RESET    (1U << 1U)
 #define RV_DM_CTRL_HARTSEL_MASK    0x03ffffc0U
 #define RV_DM_CTRL_HARTSELLO_MASK  0x03ff0000U
 #define RV_DM_CTRL_HARTSELHI_MASK  0x0000ffc0U
-#define RV_DM_CTRL_HALT_REQ        0x80000000U
-#define RV_DM_CTRL_RESUME_REQ      0x40000000U
-#define RV_DM_CTRL_HART_RESET      0x20000000U
-#define RV_DM_CTRL_HART_ACK_RESET  0x10000000U
-#define RV_DM_CTRL_SYSTEM_RESET    0x00000002U
+#define RV_DM_CTRL_HART_ACK_RESET  (1U << 28U)
+#define RV_DM_CTRL_HART_RESET      (1U << 29U)
+#define RV_DM_CTRL_RESUME_REQ      (1U << 30U)
+#define RV_DM_CTRL_HALT_REQ        (1U << 31U)
 #define RV_DM_CTRL_HARTSELLO_SHIFT 16U
 #define RV_DM_CTRL_HARTSELHI_SHIFT 4U
 
-#define RV_DM_STAT_ALL_RESUME_ACK 0x00020000U
-#define RV_DM_STAT_NON_EXISTENT   0x00004000U
-#define RV_DM_STAT_ALL_HALTED     0x00000200U
-#define RV_DM_STAT_ALL_RESET      0x00080000U
+#define RV_DM_STAT_ALL_HALTED     (1U << 9U)
+#define RV_DM_STAT_UNAVAILABLE    (1U << 12U)
+#define RV_DM_STAT_NON_EXISTENT   (1U << 14U)
+#define RV_DM_STAT_ALL_RESUME_ACK (1U << 17U)
+#define RV_DM_STAT_ALL_RESET      (1U << 19U)
 
-#define RV_DM_ABST_STATUS_BUSY       0x00001000U
-#define RV_DM_ABST_STATUS_DATA_COUNT 0x0000000fU
+#define RV_DM_ABST_STATUS_BUSY              (1U << 12U)
+#define RV_DM_ABST_STATUS_DATA_COUNT        0x0000000fU
+#define RV_DM_ABST_STATUS_PROGBUFSIZE_MASK  0x1f000000U
+#define RV_DM_ABST_STATUS_PROGBUFSIZE_SHIFT 24U
 
 #define RV_DM_SYSBUS_STATUS_ADDR_WIDTH_MASK 0x00000fe0U
 
 #define RV_CSR_FORCE_MASK   0xc000U
 #define RV_CSR_FORCE_32_BIT 0x4000U
 #define RV_CSR_FORCE_64_BIT 0x8000U
+#define RV_CSR_TYPE_MASK    0x3000U
+#define RV_CSR_TYPE_GPR     0x1000U
+#define RV_CSR_ADDR_MASK    0x0fffU
 
 /* The following is a set of CSR address definitions */
 /* misa -> The Hart's machine ISA register */
@@ -102,14 +110,34 @@
 /* tdata2 -> selected trigger configuration register 2 */
 #define RV_TRIG_DATA_2 0x7a2U
 
-#define RV_ISA_EXTENSIONS_MASK 0x03ffffffU
+/*
+ * Instructions for reading and writing CSRs through a0
+ * CSRR -> CSR Read, abuses the CSRRS atomic read and set bits instruction
+ * CSRW -> CSR Write, abuses the CSRRW atomic read/write instruction
+ * In the case of CSRRS, if the rs1 register is x0, no write is performed.
+ * In the case of CSRRW, if the rd register is x0, no read is performed.
+ */
+#define RV_CSRR_A0 0x00002573U
+#define RV_CSRW_A0 0x00051073U
+
+/*
+ * A semihosting call is three consecutive uncompressed instructions:
+ * 0x01f01013 slli zero, zero 0x1f;
+ * 0x00100073 ebreak;
+ * 0x40705013 srai zero, zero, 7.
+ */
+#define RV_ENTRY_NOP 0x01f01013U
+#define RV_EXIT_NOP  0x40705013U
 
 #define RV_VENDOR_JEP106_CONT_MASK 0x7fffff80U
 #define RV_VENDOR_JEP106_CODE_MASK 0x7fU
 
-#define RV_DCSR_STEP       0x00000004U
-#define RV_DCSR_CAUSE_MASK 0x000001c0U
-#define RV_DCSR_STEPIE     0x00000800U
+#define RV_DCSR_STEP           0x00000004U
+#define RV_DCSR_CAUSE_MASK     0x000001c0U
+#define RV_DCSR_STEPIE         0x00000800U
+#define RV_DCSR_EBREAK_MACHINE 0x00008000U
+#define RV_DCSR_STOP_TIME      (1U << 9)
+#define RV_DCSR_STOP_COUNT     (1U << 10)
 
 #define RV_GPRS_COUNT 32U
 
@@ -140,24 +168,67 @@ static const char *const riscv_gpr_names[RV_GPRS_COUNT] = {
 	"t3", "t4", "t5", "t6",
 };
 
-typedef struct riscv_csr_descriptor  {
+// clang-format on
+
+typedef struct riscv_csr_descriptor {
 	const char *name;
 	const uint32_t csr_number; // fits in 16 bits actually (?)
 } riscv_csr_descriptor_s;
 
-static const riscv_csr_descriptor_s riscv_csrs[]={
-	{"mstatus",RV_CSR_STATUS},
-	{"misa",RV_CSR_MISA},
-	{"mie",	RV_CSR_MIE},
-	{"mtvec",	RV_CSR_MTVEC},
-	{"tscratch",RV_CSR_MSCRATCH},
-	{"mepc",	RV_CSR_MEPC},
-	{"mcause",RV_CSR_MCAUSE},
-	{"mtval",	RV_CSR_MTVAL},
-	{"mip",	RV_CSR_MIP},
+static const riscv_csr_descriptor_s riscv_csrs[] = {
+	{"mstatus", RV_CSR_STATUS},
+	{"misa", RV_CSR_MISA},
+	{"mie", RV_CSR_MIE},
+	{"mtvec", RV_CSR_MTVEC},
+	{"mscratch", RV_CSR_MSCRATCH},
+	{"mepc", RV_CSR_MEPC},
+	{"mcause", RV_CSR_MCAUSE},
+	{"mtval", RV_CSR_MTVAL},
+	{"mip", RV_CSR_MIP},
 };
-
-// clang-format on
+// fpu registers straight from gdb https://patchwork.kernel.org/project/qemu-devel/patch/20181228220731.4753-1-jimw@sifive.com/
+// actual order from gdb 13.2
+// csr registers declared in the "normal" registers section, they may also need to be in the csr section
+static const char *riscv_fpu_ctrl_regs[] = {
+	"flags",
+	"rm",
+	"csr",
+};
+// Regular  FPU register suffixes
+static const char *riscv_fpu_regs[] = {
+	"t0",
+	"t1",
+	"t2",
+	"t3",
+	"t4",
+	"t5",
+	"t6",
+	"t7",
+	"s0",
+	"s1",
+	"a0",
+	"a1",
+	"a2",
+	"a3",
+	"a4",
+	"a5",
+	"a6",
+	"a7",
+	"s2",
+	"s3",
+	"s4",
+	"s5",
+	"s6",
+	"s7",
+	"s8",
+	"s9",
+	"s10",
+	"s11",
+	"t8",
+	"t9",
+	"t10",
+	"t11",
+};
 
 /* General-purpose register types */
 static const gdb_reg_type_e riscv_gpr_types[RV_GPRS_COUNT] = {
@@ -212,10 +283,7 @@ static riscv_debug_version_e riscv_dm_version(uint32_t status);
 
 static uint32_t riscv_hart_discover_isa(riscv_hart_s *hart);
 static void riscv_hart_discover_triggers(riscv_hart_s *hart);
-static void riscv_hart_memory_access_type(riscv_hart_s *hart);
-
-static bool riscv_attach(target_s *target);
-static void riscv_detach(target_s *target);
+static void riscv_hart_memory_access_type(target_s *target);
 
 static const char *riscv_target_description(target_s *target);
 
@@ -224,13 +292,22 @@ static void riscv_reset(target_s *target);
 
 void riscv_dmi_init(riscv_dmi_s *const dmi)
 {
-	/* If we don't currently know how to talk to this DMI, warn and fail */
+	/*
+	 * The DMI version does not actually matter here, the implementation details have already been
+	 * abstracted away at this point and we have a generic DMI to work with
+	 *
+	 * But the dminfo register (at 0x11) of v0.11 DM is incompatible with dmstatus (also at 0x11) of
+	 * later versions, meaning we can't easily/reliably determine the version of the DM.
+	 * We ignore all v0.11 DMI's in the hope we don't encounter a v0.11 DM with a later version DMI.
+	 */
 	if (dmi->version == RISCV_DEBUG_UNKNOWN)
 		return;
 	if (dmi->version == RISCV_DEBUG_0_11) {
-		DEBUG_INFO("RISC-V debug v0.11 not presently supported\n");
+		DEBUG_INFO("RISC-V debug v0.11 DMI is not presently supported\n");
 		return;
 	}
+	if (dmi->version == RISCV_DEBUG_NONSTANDARD)
+		DEBUG_INFO("RISC-V non-standard DMI, proceeding anyway\n");
 
 	/* Iterate through the possible DMs and probe implemented ones */
 	/* The first DM is always at base address 0 */
@@ -244,8 +321,11 @@ void riscv_dmi_init(riscv_dmi_s *const dmi)
 		}
 		const riscv_debug_version_e dm_version = riscv_dm_version(dm_status);
 
-		/* If the DM is not unimplemented, allocate a structure for it and do further processing */
-		if (dm_version != RISCV_DEBUG_UNIMPL) {
+		/*
+		 * If the DM is not unimplemented and is a supported version,
+		 * allocate a structure for it and do further processing
+		 */
+		if (dm_version == RISCV_DEBUG_0_13 || dm_version == RISCV_DEBUG_1_0) {
 			riscv_dm_s *dbg_module = calloc(1, sizeof(*dbg_module));
 			if (!dbg_module) { /* calloc failed: heap exhaustion */
 				DEBUG_WARN("calloc: failed in %s\n", __func__);
@@ -259,7 +339,8 @@ void riscv_dmi_init(riscv_dmi_s *const dmi)
 			/* If we failed to discover any Harts, free the structure */
 			if (!dbg_module->ref_count)
 				free(dbg_module);
-		}
+		} else if (dm_version != RISCV_DEBUG_UNIMPL)
+			DEBUG_INFO("Ignoring DM with unsupported version\n");
 
 		/* Read out the address of the next DM */
 		if (!riscv_dmi_read(dmi, base_addr + RV_DM_NEXT_DM, &base_addr)) {
@@ -293,6 +374,11 @@ static void riscv_dm_init(riscv_dm_s *const dbg_module)
 		/* If the hart doesn't exist, the spec says to terminate scan */
 		if (status & RV_DM_STAT_NON_EXISTENT)
 			break;
+		/* If the hart is not available, skip it */
+		if (status & RV_DM_STAT_UNAVAILABLE) {
+			DEBUG_INFO("Skipping hart %" PRIu32 " -> Unavailable\n", hart_idx);
+			continue;
+		}
 
 		riscv_hart_s *hart = calloc(1, sizeof(*hart));
 		if (!hart) { /* calloc failed: heap exhaustion */
@@ -310,16 +396,17 @@ static void riscv_dm_init(riscv_dm_s *const dbg_module)
 
 static uint8_t riscv_isa_address_width(const uint32_t isa)
 {
-	switch (isa >> 30U) {
-	case 1:
+	switch ((isa & RV_ISA_MXL_MASK) >> RV_ISA_MXL_SHIFT) {
+	case RV_ISA_MXL_32:
 		return 32U;
-	case 2:
+	case RV_ISA_MXL_64:
 		return 64U;
-	case 3:
+	case RV_ISA_MXL_128:
 		return 128U;
+	default:
+		DEBUG_INFO("Unknown address width, defaulting to 32\n");
+		return 32U;
 	}
-	DEBUG_INFO("Unknown address width, defaulting to 32\n");
-	return 32U;
 }
 
 static void riscv_hart_read_ids(riscv_hart_s *const hart)
@@ -347,6 +434,58 @@ static void riscv_hart_read_ids(riscv_hart_s *const hart)
 	/* rv128 is unimpl. */
 }
 
+static size_t riscv_snprint_isa_subset(
+	char *const string_buffer, const size_t buffer_size, const uint8_t access_width, const uint32_t extensions)
+{
+	size_t offset = snprintf(string_buffer, buffer_size, "rv%u", access_width);
+
+	const bool is_embedded = extensions & RV_ISA_EXT_EMBEDDED;
+
+	offset = write_char(string_buffer, buffer_size, offset, is_embedded ? 'e' : 'i');
+
+	const bool is_general_purpose_isa =
+		!is_embedded && (extensions & RV_ISA_EXT_GENERAL_PURPOSE) == RV_ISA_EXT_GENERAL_PURPOSE;
+
+	if (is_general_purpose_isa) {
+		offset = write_char(string_buffer, buffer_size, offset, 'g');
+		if (extensions & RV_ISA_EXT_QUAD_FLOAT)
+			offset = write_char(string_buffer, buffer_size, offset, 'q');
+	} else {
+		if (extensions & RV_ISA_EXT_MUL_DIV_INT)
+			offset = write_char(string_buffer, buffer_size, offset, 'm');
+		if (extensions & RV_ISA_EXT_ATOMIC)
+			offset = write_char(string_buffer, buffer_size, offset, 'a');
+		if (extensions & RV_ISA_EXT_QUAD_FLOAT)
+			offset = write_char(string_buffer, buffer_size, offset, 'q'); /* Implies d */
+		else if (extensions & RV_ISA_EXT_DOUBLE_FLOAT)
+			offset = write_char(string_buffer, buffer_size, offset, 'd'); /* Implies f */
+		else if (extensions & RV_ISA_EXT_SINGLE_FLOAT)
+			offset = write_char(string_buffer, buffer_size, offset, 'f');
+	}
+	if (extensions & RV_ISA_EXT_DECIMAL_FLOAT)
+		offset = write_char(string_buffer, buffer_size, offset, 'l');
+	if (extensions & RV_ISA_EXT_COMPRESSED)
+		offset = write_char(string_buffer, buffer_size, offset, 'c');
+	if (extensions & RV_ISA_EXT_BIT_MANIP)
+		offset = write_char(string_buffer, buffer_size, offset, 'b');
+	if (extensions & RV_ISA_EXT_DYNAMIC_LANG)
+		offset = write_char(string_buffer, buffer_size, offset, 'j');
+	if (extensions & RV_ISA_EXT_TRANSACT_MEM)
+		offset = write_char(string_buffer, buffer_size, offset, 't');
+	if (extensions & RV_ISA_EXT_PACKED_SIMD)
+		offset = write_char(string_buffer, buffer_size, offset, 'p');
+	if (extensions & RV_ISA_EXT_VECTOR)
+		offset = write_char(string_buffer, buffer_size, offset, 'v');
+	if (extensions & RV_ISA_EXT_USER_INTERRUPTS)
+		offset = write_char(string_buffer, buffer_size, offset, 'n');
+
+	/* null-terminate the string */
+	if (string_buffer && buffer_size > 0)
+		string_buffer[offset < buffer_size ? offset : buffer_size - 1U] = '\0';
+
+	return offset;
+}
+
 static bool riscv_hart_init(riscv_hart_s *const hart)
 {
 	/* Allocate a new target */
@@ -354,7 +493,7 @@ static bool riscv_hart_init(riscv_hart_s *const hart)
 	if (!target)
 		return false;
 
-	/* Grab a reference to the DMI and DM structurues and do preliminary setup of the target structure */
+	/* Grab a reference to the DMI and DM structures and do preliminary setup of the target structure */
 	riscv_dm_ref(hart->dbg_module);
 	target->driver = "RISC-V";
 	target->priv = hart;
@@ -365,15 +504,21 @@ static bool riscv_hart_init(riscv_hart_s *const hart)
 	uint32_t isa = riscv_hart_discover_isa(hart);
 	hart->address_width = riscv_isa_address_width(isa);
 	hart->extensions = isa & RV_ISA_EXTENSIONS_MASK;
+	/* Figure out if the target needs us to use sysbus or not for memory access */
+	riscv_hart_memory_access_type(target);
+	/* Then read out the ID registers */
 	riscv_hart_read_ids(hart);
 
-	DEBUG_INFO("Hart %" PRIx32 ": %u-bit RISC-V (arch = %08" PRIx32 "), vendor = %" PRIx32 ", impl = %" PRIx32
-			   ", exts = %08" PRIx32 "\n",
-		hart->hartid, hart->access_width, hart->archid, hart->vendorid, hart->implid, hart->extensions);
+	/* Build the ISA subset string from the Hart */
+	riscv_snprint_isa_subset(hart->isa_name, sizeof(hart->isa_name), hart->access_width, hart->extensions);
+	target->core = hart->isa_name;
+
+	DEBUG_INFO("Hart %" PRIx32 ": %u-bit RISC-V (arch = %08" PRIx32 "), %s ISA (exts = %08" PRIx32
+			   "), vendor = %" PRIx32 ", impl = %" PRIx32 "\n",
+		hart->hartid, hart->access_width, hart->archid, hart->isa_name, hart->extensions, hart->vendorid, hart->implid);
 
 	/* We don't support rv128, so tell the user and fast-quit on this target. */
 	if (hart->access_width == 128U) {
-		target->core = "(unsup) rv128";
 		DEBUG_WARN("rv128 is unsupported, ignoring this hart\n");
 		return true;
 	}
@@ -381,9 +526,18 @@ static bool riscv_hart_init(riscv_hart_s *const hart)
 	/* If the hart implements mvendorid, this gives us the JEP-106, otherwise use the DTM designer code */
 	target->designer_code = hart->vendorid ? hart->vendorid : hart->dbg_module->dmi_bus->designer_code;
 	target->cpuid = hart->archid;
+	/* If the DMI bus is provided via ADI, grab the AP's partno for the target */
+	if (hart->dbg_module->dmi_bus->dev_index == 0xffU && hart->dbg_module->dmi_bus->idle_cycles == 0xffU)
+		target->part_id = ((riscv_dmi_ap_s *)hart->dbg_module->dmi_bus)->ap->partno;
 
+	/*
+	 * Now we've identified the target, and before we can do things like trigger discovery
+	 * we need to first run any target-specific setup (eg, halting the WDTs on the ESP32-C3)
+	 * so the next steps won't get screwed up by them.
+	 */
+	esp32c3_target_prepare(target);
+	/* Now we're in a safe environment, leasurely read out the triggers, etc. */
 	riscv_hart_discover_triggers(hart);
-	riscv_hart_memory_access_type(hart);
 
 	/* Setup core-agnostic target functions */
 	target->attach = riscv_attach;
@@ -430,7 +584,7 @@ static bool riscv_dmi_read(riscv_dmi_s *const dmi, const uint32_t address, uint3
 	} while (dmi->fault == RV_DMI_TOO_SOON);
 
 	if (result)
-		DEBUG_TARGET("%s:  %08" PRIx32 " -> %08" PRIx32 "\n", __func__, address, *value);
+		DEBUG_PROTO("%s:  %08" PRIx32 " -> %08" PRIx32 "\n", __func__, address, *value);
 	else
 		DEBUG_WARN("%s:  %08" PRIx32 " failed: %u\n", __func__, address, dmi->fault);
 	return result;
@@ -438,7 +592,7 @@ static bool riscv_dmi_read(riscv_dmi_s *const dmi, const uint32_t address, uint3
 
 static bool riscv_dmi_write(riscv_dmi_s *const dmi, const uint32_t address, const uint32_t value)
 {
-	DEBUG_TARGET("%s: %08" PRIx32 " <- %08" PRIx32 "\n", __func__, address, value);
+	DEBUG_PROTO("%s: %08" PRIx32 " <- %08" PRIx32 "\n", __func__, address, value);
 
 	bool result = false;
 	do {
@@ -475,6 +629,11 @@ static riscv_debug_version_e riscv_dm_version(const uint32_t status)
 	case 3:
 		DEBUG_INFO("RISC-V debug v1.0 DM\n");
 		return RISCV_DEBUG_1_0;
+	case 15:
+		DEBUG_INFO("RISC-V debug non-standard DM\n");
+		return RISCV_DEBUG_NONSTANDARD;
+	default:
+		break;
 	}
 	DEBUG_INFO("Please report part with unknown RISC-V debug DM version %x\n", version);
 	return RISCV_DEBUG_UNKNOWN;
@@ -488,8 +647,12 @@ static inline void riscv_dmi_ref(riscv_dmi_s *const dmi)
 static inline void riscv_dmi_unref(riscv_dmi_s *const dmi)
 {
 	--dmi->ref_count;
-	if (!dmi->ref_count)
+	if (!dmi->ref_count) {
+		/* Check if the DMI bus is on an AP */
+		if (dmi->dev_index == 0xffU && dmi->idle_cycles == 0xffU)
+			adiv5_ap_unref(((riscv_dmi_ap_s *)dmi)->ap);
 		free(dmi);
+	}
 }
 
 static void riscv_dm_ref(riscv_dm_s *const dbg_module)
@@ -514,9 +677,14 @@ static uint32_t riscv_hart_discover_isa(riscv_hart_s *const hart)
 	uint32_t data_registers = 0;
 	if (!riscv_dm_read(hart->dbg_module, RV_DM_ABST_CTRLSTATUS, &data_registers))
 		return 0U;
-	/* And use the data count bits to divine an initial guess on the platform width */
+	/* Extract the program buffer size in DM registers */
+	hart->progbuf_size = (data_registers & RV_DM_ABST_STATUS_PROGBUFSIZE_MASK) >> RV_DM_ABST_STATUS_PROGBUFSIZE_SHIFT;
+	/* Now use the data count bits to divine an initial guess on the platform width */
 	data_registers &= RV_DM_ABST_STATUS_DATA_COUNT;
-	DEBUG_INFO("Hart has %" PRIu32 " data registers\n", data_registers);
+	DEBUG_INFO("Hart has %" PRIu32 " data registers and %u progbuf registers\n", data_registers, hart->progbuf_size);
+	/* Memory access using just 1 progbuf slot is possible */
+	if (hart->progbuf_size >= 1U)
+		hart->flags |= RV_HART_FLAG_MEMORY_PROGBUF;
 	/* Check we have at least enough data registers for arg0 */
 	if (data_registers >= 4)
 		hart->access_width = 128U;
@@ -531,7 +699,7 @@ static uint32_t riscv_hart_discover_isa(riscv_hart_s *const hart)
 	do {
 		DEBUG_INFO("Attempting %u-bit read on misa\n", hart->access_width);
 		/* Try reading the register on the guessed width */
-		uint32_t isa_data[4] = {};
+		uint32_t isa_data[4] = {0U};
 		bool result = riscv_csr_read(hart, RV_ISA, isa_data);
 		if (result) {
 			if (hart->access_width == 128U)
@@ -594,16 +762,8 @@ bool riscv_command_wait_complete(riscv_hart_s *const hart)
 	return hart->status == RISCV_HART_NO_ERROR;
 }
 
-bool riscv_csr_read(riscv_hart_s *const hart, const uint16_t reg, void *const data)
+static bool riscv_csr_read_data(riscv_hart_s *const hart, void *const data, const uint8_t access_width)
 {
-	const uint8_t access_width = (reg & RV_CSR_FORCE_MASK) ? riscv_csr_access_width(reg) : hart->access_width;
-	DEBUG_TARGET("Reading %u-bit CSR %03x\n", access_width, reg & ~RV_CSR_FORCE_MASK);
-	/* Set up the register read and wait for it to complete */
-	if (!riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
-			RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_READ | RV_REG_XFER | riscv_hart_access_width(access_width) |
-				(reg & ~RV_CSR_FORCE_MASK)) ||
-		!riscv_command_wait_complete(hart))
-		return false;
 	uint32_t *const value = (uint32_t *)data;
 	/* If we're doing a 128-bit read, grab the upper-most 2 uint32_t's */
 	if (access_width == 128U &&
@@ -617,26 +777,157 @@ bool riscv_csr_read(riscv_hart_s *const hart, const uint16_t reg, void *const da
 	return riscv_dm_read(hart->dbg_module, RV_DM_DATA0, value);
 }
 
+static bool riscv_csr_progbuf_read(riscv_hart_s *const hart, const uint16_t reg, void *const data)
+{
+	/* Set up the program buffer to read out the target CSR */
+	if (!riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE + 0U, RV_CSRR_A0 | ((reg & RV_CSR_ADDR_MASK) << 20U)))
+		return false;
+	/* If there's more than one progbuf register, set the second to an ebreak */
+	if (hart->progbuf_size > 1U && !riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE + 1U, RV_EBREAK))
+		return false;
+
+	/* Execute the program buffer we've set up, reading a0 out to keep it safe */
+	bool result = riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
+		RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_READ | RV_REG_XFER | RV_ABST_POSTEXEC |
+			riscv_hart_access_width(hart->access_width) | RV_GPR_A0);
+	/* Wait for both the register read and progbuf execution to complete */
+	result &= riscv_command_wait_complete(hart);
+	/* Extract the data read out by the GPR read */
+	uint32_t a0_value[4];
+	result &= riscv_csr_read_data(hart, a0_value, hart->access_width);
+	/* Now try to read out the requested data from a0 at the requested size */
+	result &= riscv_csr_read(hart, RV_GPR_A0 | (reg & RV_CSR_FORCE_MASK), data);
+	/* Whatever happened, now put back a0 from before */
+	return riscv_csr_write(hart, RV_GPR_A0, a0_value) && result;
+}
+
+bool riscv_csr_read(riscv_hart_s *const hart, const uint16_t reg, void *const data)
+{
+	const uint8_t access_width = (reg & RV_CSR_FORCE_MASK) ? riscv_csr_access_width(reg) : hart->access_width;
+	DEBUG_TARGET("Reading %u-bit CSR %03x\n", access_width, reg & ~RV_CSR_FORCE_MASK);
+	/* If the read must be completed using the progbuf mechanism, switch to doing that */
+	if ((hart->flags & RV_HART_FLAG_DATA_GPR_ONLY) && (reg & RV_CSR_TYPE_MASK) != RV_CSR_TYPE_GPR)
+		return riscv_csr_progbuf_read(hart, reg, data);
+	/* Set up the register read and wait for it to complete */
+	if (!riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
+			RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_READ | RV_REG_XFER | riscv_hart_access_width(access_width) |
+				(reg & ~RV_CSR_FORCE_MASK)) ||
+		!riscv_command_wait_complete(hart)) {
+		/*
+		 * Figure out why the read failed - if it's because the command requested is unsupported,
+		 * then restart and use the program buffer mechanism instead, marking the hart as supporting
+		 * only GPR access using abstract commands. NB: we have no recourse if no progbuf regs are implemented.
+		 */
+		if (hart->status == RISCV_HART_NOT_SUPP && (reg & RV_CSR_TYPE_MASK) != RV_CSR_TYPE_GPR &&
+			hart->progbuf_size > 0U) {
+			hart->flags |= RV_HART_FLAG_DATA_GPR_ONLY;
+			return riscv_csr_read(hart, reg, data);
+		}
+		return false;
+	}
+	return riscv_csr_read_data(hart, data, access_width);
+}
+
+static bool riscv_csr_write_data(riscv_hart_s *const hart, const void *const data, const uint8_t access_width)
+{
+	const uint32_t *const value = (const uint32_t *)data;
+	/* Regardless of width, we have to write data0 */
+	if (!riscv_dm_write(hart->dbg_module, RV_DM_DATA0, value[0]))
+		return false;
+	/* If we're doing at least a 64-bit wide access, set up data1 */
+	if (access_width >= 64U && !riscv_dm_write(hart->dbg_module, RV_DM_DATA1, value[1]))
+		return false;
+	/* For a 128-bit access, set up data2 and data3 too */
+	if (access_width == 128 &&
+		!(riscv_dm_write(hart->dbg_module, RV_DM_DATA2, value[2]) &&
+			riscv_dm_write(hart->dbg_module, RV_DM_DATA3, value[3])))
+		return false;
+	return true;
+}
+
+static bool riscv_csr_progbuf_write(riscv_hart_s *const hart, const uint16_t reg, const void *const data)
+{
+	/* Read out a0 to keep it safe as the actions below clobber it */
+	uint32_t a0_value[4];
+	if (!riscv_csr_read(hart, RV_GPR_A0, a0_value))
+		return false;
+
+	/* Set up the program buffer to write to the target CSR */
+	if (!riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE + 0U, RV_CSRW_A0 | ((reg & RV_CSR_ADDR_MASK) << 20U)))
+		return false;
+	/* If there's more than one progbuf register, set the second to an ebreak */
+	if (hart->progbuf_size > 1U && !riscv_dm_write(hart->dbg_module, RV_DM_PROGBUF_BASE + 1U, RV_EBREAK))
+		return false;
+
+	/* Figure out what access width should be used for the data phase of this */
+	const uint8_t access_width = (reg & RV_CSR_FORCE_MASK) ? riscv_csr_access_width(reg) : hart->access_width;
+	/* Set up the data for the write */
+	if (!riscv_csr_write_data(hart, data, access_width))
+		return false;
+	/* Execute the program buffer we've set up, writing the data into a0 first */
+	bool result = riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
+		RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_WRITE | RV_REG_XFER | RV_ABST_POSTEXEC |
+			riscv_hart_access_width(access_width) | RV_GPR_A0);
+	/* Wait for both the register write and progbuf execution to complete */
+	result &= riscv_command_wait_complete(hart);
+	/* Whatever happened, now put back a0 from before */
+	return riscv_csr_write(hart, RV_GPR_A0, a0_value) && result;
+}
+
 bool riscv_csr_write(riscv_hart_s *const hart, const uint16_t reg, const void *const data)
 {
 	const uint8_t access_width = (reg & RV_CSR_FORCE_MASK) ? riscv_csr_access_width(reg) : hart->access_width;
 	DEBUG_TARGET("Writing %u-bit CSR %03x\n", access_width, reg & ~RV_CSR_FORCE_MASK);
+	/* If the write must be completed using the progbuf mechanism, switch to doing that */
+	if ((hart->flags & RV_HART_FLAG_DATA_GPR_ONLY) && (reg & RV_CSR_TYPE_MASK) != RV_CSR_TYPE_GPR)
+		return riscv_csr_progbuf_write(hart, reg, data);
 	/* Set up the data registers based on the Hart native access size */
-	const uint32_t *const value = (const uint32_t *)data;
-	if (!riscv_dm_write(hart->dbg_module, RV_DM_DATA0, value[0]))
-		return false;
-	if (access_width >= 64U && !riscv_dm_write(hart->dbg_module, RV_DM_DATA1, value[1]))
-		return false;
-	if (access_width == 128 &&
-		!(riscv_dm_write(hart->dbg_module, RV_DM_DATA2, value[2]) &&
-			riscv_dm_write(hart->dbg_module, RV_DM_DATA3, value[3])))
+	if (!riscv_csr_write_data(hart, data, access_width))
 		return false;
 	/* Configure and run the write */
 	if (!riscv_dm_write(hart->dbg_module, RV_DM_ABST_COMMAND,
 			RV_DM_ABST_CMD_ACCESS_REG | RV_ABST_WRITE | RV_REG_XFER | riscv_hart_access_width(access_width) |
 				(reg & ~RV_CSR_FORCE_MASK)))
 		return false;
-	return riscv_command_wait_complete(hart);
+	if (!riscv_command_wait_complete(hart)) {
+		/*
+		 * Figure out why the write failed - if it's because the command requested is unsupported,
+		 * then restart and use the program buffer mechanism instead, marking the hart as supporting
+		 * only GPR access using abstract commands. NB: we have no recourse if no progbuf regs are implemented.
+		 */
+		if (hart->status == RISCV_HART_NOT_SUPP && (reg & RV_CSR_TYPE_MASK) != RV_CSR_TYPE_GPR &&
+			hart->progbuf_size > 0U) {
+			hart->flags |= RV_HART_FLAG_DATA_GPR_ONLY;
+			return riscv_csr_write(hart, reg, data);
+		}
+		return false;
+	}
+	return true;
+}
+
+static target_addr64_t riscv_pc_read(riscv_hart_s *const hart)
+{
+	target_addr64_t data = 0U;
+	riscv_csr_read(hart, RV_DPC, &data);
+	return data;
+}
+
+static bool riscv_hostio_request(target_s *const target)
+{
+	/* Read out syscall number from a0/x10 and first argument from a1/x11 */
+	riscv_hart_s *const hart = riscv_hart_struct(target);
+	uint64_t syscall = 0U;
+	riscv_csr_read(hart, RV_GPR_A0, &syscall);
+	uint64_t a1 = 0U;
+	riscv_csr_read(hart, RV_GPR_A1, &a1);
+
+	/* Hand off to the main semihosting implementation */
+	const int32_t result = semihosting_request(target, syscall, a1);
+
+	/* Write the result back to the target */
+	riscv_csr_write(hart, RV_GPR_A0, &result);
+	/* Return if the request was in any way interrupted */
+	return target->tc->interrupted;
 }
 
 uint8_t riscv_mem_access_width(const riscv_hart_s *const hart, const target_addr_t address, const size_t length)
@@ -684,7 +975,11 @@ static void riscv_hart_discover_triggers(riscv_hart_s *const hart)
 		riscv_csr_write(hart, RV_TRIG_SELECT | RV_CSR_FORCE_32_BIT, &trigger);
 		/* Try reading the trigger info */
 		uint32_t info = 0;
-		/* Some chips reply ok but return 0 (WCH)*/
+		/*
+		 * If the read succeeds but info is still 0, assume we're talking to something like a WCH device
+		 * which'll do this despite not actually implementing the tinfo register. Handle it the same as
+		 * the read explicitly failing.
+		 */
 		if (!riscv_csr_read(hart, RV_TRIG_INFO | RV_CSR_FORCE_32_BIT, &info) || !info) {
 			/*
 			 * If that fails, it's probably because the tinfo register isn't implemented, so read
@@ -709,13 +1004,21 @@ static void riscv_hart_discover_triggers(riscv_hart_s *const hart)
 		/* Now info's bottom 16 bits contain the supported trigger modes, so write this info to the slot in the hart */
 		hart->trigger_uses[trigger] = info;
 		DEBUG_TARGET("Hart trigger slot %" PRIu32 " modes: %04" PRIx32 "\n", trigger, info);
+#ifndef DEBUG_TARGET_IS_NOOP
+		/* Display whatever contents of tdata2 (normally address to match for stale trigger) */
+		target_addr64_t tdata2 = 0;
+		riscv_csr_read(hart, RV_TRIG_DATA_2, &tdata2);
+		DEBUG_TARGET("Hart trigger slot %" PRIu32 " tdata2 = %08" PRIx32 "%08" PRIx32 "\n", trigger,
+			(uint32_t)(tdata2 >> 32U), (uint32_t)tdata2);
+#endif
 	}
 }
 
-static void riscv_hart_memory_access_type(riscv_hart_s *const hart)
+static void riscv_hart_memory_access_type(target_s *const target)
 {
-	uint32_t sysbus_status;
+	riscv_hart_s *const hart = riscv_hart_struct(target);
 	hart->flags &= (uint8_t)~RV_HART_FLAG_MEMORY_SYSBUS;
+	uint32_t sysbus_status;
 	/*
 	 * Try reading the system bus access control and status register.
 	 * Check if the value read back is non-zero for the sbasize field
@@ -724,7 +1027,9 @@ static void riscv_hart_memory_access_type(riscv_hart_s *const hart)
 		!(sysbus_status & RV_DM_SYSBUS_STATUS_ADDR_WIDTH_MASK))
 		return;
 	/* If all the checks passed, we now have a valid system bus so can proceed with using it for memory access */
-	hart->flags = RV_HART_FLAG_MEMORY_SYSBUS | (sysbus_status & RV_HART_FLAG_ACCESS_WIDTH_MASK);
+	hart->flags |= RV_HART_FLAG_MEMORY_SYSBUS | (sysbus_status & RV_HART_FLAG_ACCESS_WIDTH_MASK);
+	/* System Bus also means the target can have memory read without halting */
+	target->target_options |= TOPT_NON_HALTING_MEM_IO;
 	/* Make sure the system bus is not in any kind of error state */
 	(void)riscv_dm_write(hart->dbg_module, RV_DM_SYSBUS_CTRLSTATUS, 0x00407000U);
 }
@@ -750,8 +1055,10 @@ riscv_match_size_e riscv_breakwatch_match_size(const size_t size)
 		return RV_MATCH_SIZE_112_BIT;
 	case 128U:
 		return RV_MATCH_SIZE_128_BIT;
+	default:
+		break;
 	}
-	return 0;
+	return 0U;
 }
 
 bool riscv_config_trigger(riscv_hart_s *const hart, const uint32_t trigger, const riscv_trigger_state_e mode,
@@ -772,7 +1079,7 @@ bool riscv_config_trigger(riscv_hart_s *const hart, const uint32_t trigger, cons
 	return result;
 }
 
-static bool riscv_attach(target_s *const target)
+bool riscv_attach(target_s *const target)
 {
 	riscv_hart_s *const hart = riscv_hart_struct(target);
 	/* If the DMI requires special preparation, do that first */
@@ -783,12 +1090,24 @@ static bool riscv_attach(target_s *const target)
 		return false;
 	/* We then need to halt the hart so the attach process can function */
 	riscv_halt_request(target);
+	/* Clear any stale triggers (after halting) */
+	for (size_t trigger = 0U; trigger < hart->triggers; trigger++) {
+		const uint32_t tdata1 = 0U;
+		const uint32_t tdata2 = 0U;
+		riscv_config_trigger(hart, trigger, RISCV_TRIGGER_MODE_UNUSED, &tdata1, &tdata2);
+	}
 	return true;
 }
 
-static void riscv_detach(target_s *const target)
+void riscv_detach(target_s *const target)
 {
 	riscv_hart_s *const hart = riscv_hart_struct(target);
+	/* Clear any stale triggers */
+	for (size_t trigger = 0U; trigger < hart->triggers; trigger++) {
+		const uint32_t tdata1 = 0U;
+		const uint32_t tdata2 = 0U;
+		riscv_config_trigger(hart, trigger, RISCV_TRIGGER_MODE_UNUSED, &tdata1, &tdata2);
+	}
 	/* Once we get done and the user's asked us to detach, we need to resume the hart */
 	riscv_halt_resume(target, false);
 	/* If the DMI needs steps done to quiesce it, finsh up with that */
@@ -835,11 +1154,26 @@ void riscv_halt_resume(target_s *const target, const bool step)
 	if (!riscv_csr_read(hart, RV_DCSR | RV_CSR_FORCE_32_BIT, &stepping_config))
 		return;
 	if (step)
-		stepping_config |= RV_DCSR_STEP | RV_DCSR_STEPIE;
-	else
-		stepping_config &= ~(RV_DCSR_STEP | RV_DCSR_STEPIE);
+		stepping_config |= RV_DCSR_STEP | RV_DCSR_STOP_TIME | RV_DCSR_STOP_COUNT;
+	else {
+		stepping_config &= ~(RV_DCSR_STEP);
+		stepping_config |= RV_DCSR_EBREAK_MACHINE;
+	}
 	if (!riscv_csr_write(hart, RV_DCSR | RV_CSR_FORCE_32_BIT, &stepping_config))
 		return;
+	/* Step over coded breakpoints */
+	uint32_t dcsr_cause = 0U;
+	riscv_csr_read(hart, RV_DCSR | RV_CSR_FORCE_32_BIT, &dcsr_cause);
+	dcsr_cause &= RV_DCSR_CAUSE_MASK;
+	if (dcsr_cause == RV_HALT_CAUSE_EBREAK) {
+		/* Read the instruction to resume on */
+		target_addr64_t program_counter = riscv_pc_read(hart);
+		/* If it actually is a breakpoint instruction, update the program counter one past it. */
+		if (target_mem32_read32(target, program_counter) == RV_EBREAK) {
+			program_counter += 4U;
+			riscv_csr_write(hart, RV_DPC, &program_counter);
+		}
+	}
 	/* Request the hart to resume */
 	if (!riscv_dm_write(hart->dbg_module, RV_DM_CONTROL, hart->hartsel | RV_DM_CTRL_RESUME_REQ))
 		return;
@@ -850,7 +1184,7 @@ void riscv_halt_resume(target_s *const target, const bool step)
 	(void)riscv_dm_write(hart->dbg_module, RV_DM_CONTROL, hart->hartsel);
 }
 
-target_halt_reason_e riscv_halt_poll(target_s *const target, target_addr_t *const watch)
+target_halt_reason_e riscv_halt_poll(target_s *const target, target_addr64_t *const watch)
 {
 	(void)watch;
 	riscv_hart_s *const hart = riscv_hart_struct(target);
@@ -867,6 +1201,21 @@ target_halt_reason_e riscv_halt_poll(target_s *const target, target_addr_t *cons
 	status &= RV_DCSR_CAUSE_MASK;
 	/* Dispatch on the cause code */
 	switch (status) {
+	case RV_HALT_CAUSE_EBREAK: {
+		/* If we've hit a programmed breakpoint, check for semihosting call. */
+		const target_addr64_t program_counter = riscv_pc_read(hart);
+		uint32_t instructions[3] = {0};
+		target_mem64_read(target, &instructions, program_counter - 4U, sizeof(instructions));
+		/* A semihosting call is three consecutive uncompressed instructions: slli zero, zero 0x1f; ebreak, srai zero, zero, 7. */
+		if (instructions[0] == RV_ENTRY_NOP && instructions[1] == RV_EBREAK && instructions[2] == RV_EXIT_NOP) {
+			if (riscv_hostio_request(target))
+				return TARGET_HALT_REQUEST;
+
+			riscv_halt_resume(target, false);
+			return TARGET_HALT_RUNNING;
+		}
+		return TARGET_HALT_BREAKPOINT;
+	}
 	case RV_HALT_CAUSE_TRIGGER:
 		/* XXX: Need to read out the triggers to find the one causing this, and grab the watch value */
 		return TARGET_HALT_BREAKPOINT;
@@ -885,7 +1234,7 @@ static void riscv_reset(target_s *const target)
 	riscv_hart_s *const hart = riscv_hart_struct(target);
 	bool has_reset = false;
 	/* If the target does not have the nRST pin inhibited, use that to initiate reset */
-	if (!(target->target_options & RV_TOPT_INHIBIT_NRST)) {
+	if (!(target->target_options & TOPT_INHIBIT_NRST)) {
 		platform_nrst_set_val(true);
 		has_reset = riscv_dm_poll_state(hart->dbg_module, RV_DM_STAT_ALL_RESET);
 		platform_nrst_set_val(false);
@@ -908,15 +1257,72 @@ static void riscv_reset(target_s *const target)
 	target_check_error(target);
 }
 
-static const char *riscv_fpu_ext_string(const uint32_t extensions)
+/*
+ * Generate the FPU section of the description.
+ * fpu_size = 32 -> single precision float
+ * fpu_size = 64 -> double precision float
+ * The following XML-equivalent is only generated for an F core (single precision HW float support):
+ *  <feature name="org.gnu.gdb.riscv.fpu">
+ *      <reg name="ft0" bitsize="32" regnum="33" />
+ *      <reg name="ft1" bitsize="32" regnum="34" />
+ *      <reg name="ft2" bitsize="32" regnum="35" />
+ *      <reg name="ft3" bitsize="32" regnum="36" />
+ *      <reg name="ft4" bitsize="32" regnum="37" />
+ *      <reg name="ft5" bitsize="32" regnum="38" />
+ *      <reg name="ft6" bitsize="32" regnum="39" />
+ *      <reg name="ft7" bitsize="32" regnum="40" />
+ *      <reg name="fs0" bitsize="32" regnum="41" />
+ *      <reg name="fs1" bitsize="32" regnum="42" />
+ *      <reg name="fa0" bitsize="32" regnum="43" />
+ *      <reg name="fa1" bitsize="32" regnum="44" />
+ *      <reg name="fa2" bitsize="32" regnum="45" />
+ *      <reg name="fa3" bitsize="32" regnum="46" />
+ *      <reg name="fa4" bitsize="32" regnum="47" />
+ *      <reg name="fa5" bitsize="32" regnum="48" />
+ *      <reg name="fa6" bitsize="32" regnum="49" />
+ *      <reg name="fa7" bitsize="32" regnum="50" />
+ *      <reg name="fs2" bitsize="32" regnum="51" />
+ *      <reg name="fs3" bitsize="32" regnum="52" />
+ *      <reg name="fs4" bitsize="32" regnum="53" />
+ *      <reg name="fs5" bitsize="32" regnum="54" />
+ *      <reg name="fs6" bitsize="32" regnum="55" />
+ *      <reg name="fs7" bitsize="32" regnum="56" />
+ *      <reg name="fs8" bitsize="32" regnum="57" />
+ *      <reg name="fs9" bitsize="32" regnum="58" />
+ *      <reg name="fs10" bitsize="32" regnum="59" />
+ *      <reg name="fs11" bitsize="32" regnum="60" />
+ *      <reg name="ft8" bitsize="32" regnum="61" />
+ *      <reg name="ft9" bitsize="32" regnum="62" />
+ *      <reg name="ft10" bitsize="32" regnum="63" />
+ *      <reg name="ft11" bitsize="32" regnum="64" />
+ *      <reg name="fflags" bitsize="32" regnum="66" save-restore="no"/>
+ *      <reg name="frm" bitsize="32" regnum="67" save-restore="no"/>
+ *      <reg name="fcsr" bitsize="32" regnum="68" save-restore="no"/>
+ *  </feature>
+ */
+static size_t riscv_build_target_fpu_description(char *const buffer, size_t max_length, size_t fpu_size)
 {
-	if (extensions & RV_ISA_EXT_QUAD_FLOAT)
-		return "q";
-	if (extensions & RV_ISA_EXT_DOUBLE_FLOAT)
-		return "d";
-	if (extensions & RV_ISA_EXT_SINGLE_FLOAT)
-		return "f";
-	return "";
+	const size_t first_fpu_register = RV_FPU_GDB_OFFSET;             // see riscv_debug.h
+	const size_t first_fpu_control_register = RV_FPU_GDB_CSR_OFFSET; // see riscv_debug.h
+	size_t offset = 0U;
+	size_t print_size = max_length;
+	offset += (size_t)snprintf(buffer + offset, print_size, "</feature><feature name=\"org.gnu.gdb.riscv.fpu\">");
+
+	for (size_t i = 0U; i < ARRAY_LENGTH(riscv_fpu_regs); ++i) {
+		if (max_length != 0U)
+			print_size = max_length - offset;
+		offset += (size_t)snprintf(buffer + offset, print_size,
+			"<reg name=\"f%s\" bitsize=\"%" PRIu32 "\"  regnum=\"%" PRIu32 "\"/>", riscv_fpu_regs[i],
+			(uint32_t)fpu_size, (uint32_t)(i + first_fpu_register));
+	}
+	for (size_t i = 0U; i < ARRAY_LENGTH(riscv_fpu_ctrl_regs); ++i) {
+		if (max_length != 0U)
+			print_size = max_length - offset;
+		offset += (size_t)snprintf(buffer + offset, print_size,
+			"<reg name=\"f%s\" bitsize=\"%" PRIu32 "\" regnum=\"%" PRIu32 "\" save-restore=\"no\"/>",
+			riscv_fpu_ctrl_regs[i], (uint32_t)fpu_size, (uint32_t)(i + first_fpu_control_register));
+	}
+	return offset;
 }
 
 /*
@@ -925,67 +1331,73 @@ static const char *riscv_fpu_ext_string(const uint32_t extensions)
  * unfortunately much less readable than the string literal it is equivalent to.
  *
  * This string it creates is the XML-equivalent to the following:
- * "<?xml version=\"1.0\"?>"
- * "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
- * "<target>"
- * "	<architecture>riscv:rv[address_width][exts]</architecture>"
- * "	<feature name=\"org.gnu.gdb.riscv.cpu\">"
- * "		<reg name=\"zero\" bitsize=\"[address_width]\" regnum=\"0\"/>"
- * "		<reg name=\"ra\" bitsize=\"[address_width]\" type=\"code_ptr\"/>"
- * "		<reg name=\"sp\" bitsize=\"[address_width]\" type=\"data_ptr\"/>"
- * "		<reg name=\"gp\" bitsize=\"[address_width]\" type=\"data_ptr\"/>"
- * "		<reg name=\"tp\" bitsize=\"[address_width]\" type=\"data_ptr\"/>"
- * "		<reg name=\"t0\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"t1\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"t2\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"fp\" bitsize=\"[address_width]\" type=\"data_ptr\"/>"
- * "		<reg name=\"s1\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a0\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a1\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a2\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a3\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a4\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a5\" bitsize=\"[address_width]\"/>"
+ *  <?xml version=\"1.0\"?>
+ *  <!DOCTYPE target SYSTEM \"gdb-target.dtd\">
+ *  <target>
+ *      <architecture>riscv:rv[address_width][exts]</architecture>
+ *      <feature name="org.gnu.gdb.riscv.cpu">
+ *          <reg name="zero" bitsize="[address_width]" regnum="0"/>
+ *          <reg name="ra" bitsize="[address_width]" type="code_ptr"/>
+ *          <reg name="sp" bitsize="[address_width]" type="data_ptr"/>
+ *          <reg name="gp" bitsize="[address_width]" type="data_ptr"/>
+ *          <reg name="tp" bitsize="[address_width]" type="data_ptr"/>
+ *          <reg name="t0" bitsize="[address_width]"/>
+ *          <reg name="t1" bitsize="[address_width]"/>
+ *          <reg name="t2" bitsize="[address_width]"/>
+ *          <reg name="fp" bitsize="[address_width]" type="data_ptr"/>
+ *          <reg name="s1" bitsize="[address_width]"/>
+ *          <reg name="a0" bitsize="[address_width]"/>
+ *          <reg name="a1" bitsize="[address_width]"/>
+ *          <reg name="a2" bitsize="[address_width]"/>
+ *          <reg name="a3" bitsize="[address_width]"/>
+ *          <reg name="a4" bitsize="[address_width]"/>
+ *          <reg name="a5" bitsize="[address_width]"/>
  * The following are only generated for an I core, not an E:
- * "		<reg name=\"a6\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"a7\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s2\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s3\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s4\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s5\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s6\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s7\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s8\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s9\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s10\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"s11\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"t3\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"t4\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"t5\" bitsize=\"[address_width]\"/>"
- * "		<reg name=\"t6\" bitsize=\"[address_width]\"/>"
+ *          <reg name="a6" bitsize="[address_width]"/>
+ *          <reg name="a7" bitsize="[address_width]"/>
+ *          <reg name="s2" bitsize="[address_width]"/>
+ *          <reg name="s3" bitsize="[address_width]"/>
+ *          <reg name="s4" bitsize="[address_width]"/>
+ *          <reg name="s5" bitsize="[address_width]"/>
+ *          <reg name="s6" bitsize="[address_width]"/>
+ *          <reg name="s7" bitsize="[address_width]"/>
+ *          <reg name="s8" bitsize="[address_width]"/>
+ *          <reg name="s9" bitsize="[address_width]"/>
+ *          <reg name="s10" bitsize="[address_width]"/>
+ *          <reg name="s11" bitsize="[address_width]"/>
+ *          <reg name="t3" bitsize="[address_width]"/>
+ *          <reg name="t4" bitsize="[address_width]"/>
+ *          <reg name="t5" bitsize="[address_width]"/>
+ *          <reg name="t6" bitsize="[address_width]"/>
  * Both are then continued with:
- * "		<reg name=\"pc\" bitsize=\"[address_width]\" type=\"code_ptr\"/>"
- * "	</feature>"
- * "</target>"
+ *          <reg name="pc" bitsize="[address_width]" type="code_ptr"/>
+ *      </feature>
+ *  </target>
  */
 static size_t riscv_build_target_description(
-	char *const buffer, size_t max_length, const uint8_t address_width, const uint32_t extensions)
+	char *const buffer, const size_t max_length, const uint8_t address_width, const uint32_t extensions)
 {
-	const bool embedded = extensions & RV_ISA_EXT_EMBEDDED;
-	const uint32_t fpu = extensions & RV_ISA_EXT_ANY_FLOAT;
-
 	size_t print_size = max_length;
 	/* Start with the "preamble" chunks, which are mostly common across targets save for 2 words. */
-	int offset = snprintf(buffer, print_size, "%s target %sriscv:rv%u%c%s%s <feature name=\"org.gnu.gdb.riscv.cpu\">",
-		gdb_xml_preamble_first, gdb_xml_preamble_second, address_width, embedded ? 'e' : 'i', riscv_fpu_ext_string(fpu),
-		gdb_xml_preamble_third);
+	int offset = snprintf(buffer, print_size, "%s target %sriscv:", gdb_xml_preamble_first, gdb_xml_preamble_second);
+	if (max_length != 0)
+		print_size = max_length - (size_t)offset;
+	/* Write the architecture string, which is the ISA subset */
+	offset += riscv_snprint_isa_subset(buffer + offset, print_size, address_width, extensions);
+	if (max_length != 0)
+		print_size = max_length - (size_t)offset;
+	/* Finally finish the rest of the preamble */
+	offset +=
+		snprintf(buffer + offset, print_size, "%s <feature name=\"org.gnu.gdb.riscv.cpu\">", gdb_xml_preamble_third);
+	if (max_length != 0)
+		print_size = max_length - (size_t)offset;
 
-	const uint8_t gprs = embedded ? 16U : 32U;
+	const uint8_t gprs = extensions & RV_ISA_EXT_EMBEDDED ? 16U : 32U;
 	/* Then build the general purpose register descriptions using the arrays at top of file */
 	/* Note that in a device using the embedded (E) extension, we only generate the first 16. */
 	for (uint8_t i = 0; i < gprs; ++i) {
 		if (max_length != 0)
-			print_size = max_length - (size_t)offset;
+			print_size = max_length - offset;
 
 		const char *const name = riscv_gpr_names[i];
 		const gdb_reg_type_e type = riscv_gpr_types[i];
@@ -996,30 +1408,37 @@ static size_t riscv_build_target_description(
 
 	/* Then build the program counter register description, which has the same bitsize as the GPRs. */
 	if (max_length != 0)
-		print_size = max_length - (size_t)offset;
+		print_size = max_length - offset;
 	offset += snprintf(buffer + offset, print_size, "<reg name=\"pc\" bitsize=\"%u\"%s/>", address_width,
 		gdb_reg_type_strings[GDB_TYPE_CODE_PTR]);
 
-	/* XXX: TODO - implement generation of the FPU feature and registers */
+	/* If the target has basic single precision support, generate a block for that */
+	if (extensions & RV_ISA_EXT_SINGLE_FLOAT) {
+		if (max_length != 0)
+			print_size = max_length - offset;
+		offset += riscv_build_target_fpu_description(buffer + offset, print_size, 32);
+	}
+
+	/* XXX: TODO - implement generation of the FPU feature and registers, double precision */
 
 	/* Add main CSR registers*/
 	if (max_length != 0)
-		print_size = max_length - (size_t)offset;
+		print_size = max_length - offset;
 	offset += snprintf(buffer + offset, print_size, "</feature><feature name=\"org.gnu.gdb.riscv.csr\">");
 	for (size_t i = 0; i < ARRAY_LENGTH(riscv_csrs); i++) {
 		if (max_length != 0)
-			print_size = max_length - (size_t)offset;
+			print_size = max_length - offset;
 		offset += snprintf(buffer + offset, print_size, " <reg name=\"%s\" bitsize=\"%u\" regnum=\"%" PRIu32 "\" %s/>",
 			riscv_csrs[i].name, address_width, riscv_csrs[i].csr_number + RV_CSR_GDB_OFFSET,
 			gdb_reg_save_restore_strings[GDB_SAVE_RESTORE_NO]);
 	}
 	/* Add the closing tags required */
 	if (max_length != 0)
-		print_size = max_length - (size_t)offset;
+		print_size = max_length - offset;
 
-	offset += snprintf(buffer + offset, print_size, "</feature></target>");
+	offset += (size_t)snprintf(buffer + offset, print_size, "</feature></target>");
 	/* offset is now the total length of the string created, discard the sign and return it. */
-	return (size_t)offset;
+	return offset;
 }
 
 static const char *riscv_target_description(target_s *const target)

@@ -23,15 +23,19 @@
 
 #include <stdint.h>
 
+/// Set the highest bit of the `jtag_ir_quirks.ir_length` to indicate that the
+/// `jtag_ir_quirks.ir_value` is  to be ignored
+#define BMD_QUIRK_IGNORE_IR_VALUE(ir_length) ((ir_length) | 0x80U)
+
 typedef struct jtag_ir_quirks {
-	uint16_t ir_value;
+	uint32_t ir_value;
 	uint8_t ir_length;
 } jtag_ir_quirks_s;
 
 typedef struct jtag_dev_descr {
 	uint32_t idcode;
 	uint32_t idmask;
-#ifdef ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 	const char *descr;
 #endif
 	void (*handler)(uint8_t jd_index);

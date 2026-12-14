@@ -1,7 +1,10 @@
 /*
  * This file is part of the Black Magic Debug project.
  *
- * Copyright (C) 2015  Richard Meadows <richardeoin>
+ * Copyright (C) 2015 Richard Meadows <richardeoin>
+ * Copyright (C) 2022-2026 1BitSquared <info@1bitsquared.com>
+ * Written by Richard Meadows <richardeoin>
+ * Modified by Rachel Mant <git@dragonmux.network>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -30,7 +33,8 @@
  * * EFR32BG13P532F512GM32 (EFR Blue Gecko)
  */
 
-/* Refer to the family reference manuals:
+/*
+ * Refer to the family reference manuals:
  *
  * Also refer to AN0062 "Programming Internal Flash Over the Serial Wire Debug Interface"
  * http://www.silabs.com/Support%20Documents/TechnicalDocs/an0062.pdf
@@ -43,39 +47,17 @@
 #include "adiv5.h"
 
 #define SRAM_BASE        0x20000000U
-#define STUB_BUFFER_BASE ALIGN(SRAM_BASE + sizeof(efm32_flash_write_stub), 4)
+#define STUB_BUFFER_BASE ALIGN(SRAM_BASE + sizeof(efm32_flash_write_stub), 4U)
 
-static bool efm32_flash_erase(target_flash_s *f, target_addr_t addr, size_t len);
-static bool efm32_flash_write(target_flash_s *f, target_addr_t dest, const void *src, size_t len);
-static bool efm32_mass_erase(target_s *t);
-
-static const uint16_t efm32_flash_write_stub[] = {
-#include "flashstub/efm32.stub"
-};
-
-static bool efm32_cmd_serial(target_s *t, int argc, const char **argv);
-static bool efm32_cmd_efm_info(target_s *t, int argc, const char **argv);
-static bool efm32_cmd_bootloader(target_s *t, int argc, const char **argv);
-
-const command_s efm32_cmd_list[] = {
-	{"serial", efm32_cmd_serial, "Prints unique number"},
-	{"efm_info", efm32_cmd_efm_info, "Prints information about the device"},
-	{"bootloader", efm32_cmd_bootloader, "Bootloader status in CLW0"},
-	{NULL, NULL, NULL},
-};
-
-/* -------------------------------------------------------------------------- */
-/* Memory System Controller (MSC) Registers                                   */
-/* -------------------------------------------------------------------------- */
-
-#define EFM32_MSC_WRITECTRL(msc) (msc + 0x008U)
-#define EFM32_MSC_WRITECMD(msc)  (msc + 0x00cU)
-#define EFM32_MSC_ADDRB(msc)     (msc + 0x010U)
-#define EFM32_MSC_WDATA(msc)     (msc + 0x018U)
-#define EFM32_MSC_STATUS(msc)    (msc + 0x01cU)
-#define EFM32_MSC_IF(msc)        (msc + 0x030U)
-#define EFM32_MSC_LOCK(msc)      (msc + (msc == 0x400c0000U ? 0x3cU : 0x40U))
-#define EFM32_MSC_MASSLOCK(msc)  (msc + 0x054U)
+/* Memory System Controller (MSC) Registers */
+#define EFM32_MSC_WRITECTRL(msc) ((msc) + 0x008U)
+#define EFM32_MSC_WRITECMD(msc)  ((msc) + 0x00cU)
+#define EFM32_MSC_ADDRB(msc)     ((msc) + 0x010U)
+#define EFM32_MSC_WDATA(msc)     ((msc) + 0x018U)
+#define EFM32_MSC_STATUS(msc)    ((msc) + 0x01cU)
+#define EFM32_MSC_IF(msc)        ((msc) + 0x030U)
+#define EFM32_MSC_LOCK(msc)      ((msc) + ((msc) == 0x400c0000U ? 0x3cU : 0x40U))
+#define EFM32_MSC_MASSLOCK(msc)  ((msc) + 0x054U)
 
 #define EFM32_MSC_LOCK_LOCKKEY     0x1b71U
 #define EFM32_MSC_MASSLOCK_LOCKKEY 0x631aU
@@ -94,20 +76,14 @@ const command_s efm32_cmd_list[] = {
 #define EFM32_MSC_STATUS_INVADDR    (1U << 2U)
 #define EFM32_MSC_STATUS_WDATAREADY (1U << 3U)
 
-/* -------------------------------------------------------------------------- */
-/* Flash Information Area                                                      */
-/* -------------------------------------------------------------------------- */
-
-#define EFM32_INFO      0x0fe00000U
+/* Flash Information Area */
+#define EFM32_INFO      UINT32_C(0x0fe00000)
 #define EFM32_USER_DATA (EFM32_INFO + 0x0000U)
 #define EFM32_LOCK_BITS (EFM32_INFO + 0x4000U)
 #define EFM32_V1_DI     (EFM32_INFO + 0x8000U)
 #define EFM32_V2_DI     (EFM32_INFO + 0x81b0U)
 
-/* -------------------------------------------------------------------------- */
-/* Lock Bits (LB)                                                             */
-/* -------------------------------------------------------------------------- */
-
+/* Lock Bits (LB) */
 #define EFM32_LOCK_BITS_DLW  (EFM32_LOCK_BITS + (4U * 127U))
 #define EFM32_LOCK_BITS_ULW  (EFM32_LOCK_BITS + (4U * 126U))
 #define EFM32_LOCK_BITS_MLW  (EFM32_LOCK_BITS + (4U * 125U))
@@ -116,10 +92,7 @@ const command_s efm32_cmd_list[] = {
 #define EFM32_CLW0_BOOTLOADER_ENABLE (1U << 1U)
 #define EFM32_CLW0_PINRESETSOFT      (1U << 2U)
 
-/* -------------------------------------------------------------------------- */
-/* Device Information (DI) Area - Version 1                                   */
-/* -------------------------------------------------------------------------- */
-
+/* Device Information (DI) Area - Version 1 */
 #define EFM32_V1_DI_CMU_LFRCOCTRL          (EFM32_V1_DI + 0x020U)
 #define EFM32_V1_DI_CMU_HFRCOCTRL          (EFM32_V1_DI + 0x028U)
 #define EFM32_V1_DI_CMU_AUXHFRCOCTRL       (EFM32_V1_DI + 0x030U)
@@ -174,13 +147,10 @@ const command_s efm32_cmd_list[] = {
 #define EFM32_V1_DI_PART_FAMILY            (EFM32_V1_DI + 0x1feU)
 #define EFM32_V1_DI_PROD_REV               (EFM32_V1_DI + 0x1ffU)
 
-/* top 24 bits of eui */
+/* Top 24 bits of EUI */
 #define EFM32_V1_DI_EUI_SILABS 0x000b57U
 
-/* -------------------------------------------------------------------------- */
-/* Device Information (DI) Area - Version 2                                   */
-/* -------------------------------------------------------------------------- */
-
+/* Device Information (DI) Area - Version 2 */
 #define EFM32_V2_DI_CAL              (EFM32_V2_DI + 0x000U) /* CRC of DI-page and calibration temperature */
 #define EFM32_V2_DI_EXTINFO          (EFM32_V2_DI + 0x020U) /* External Component description */
 #define EFM32_V2_DI_EUI48L           (EFM32_V2_DI + 0x028U) /* EUI48 OUI and Unique identifier */
@@ -254,19 +224,15 @@ const command_s efm32_cmd_list[] = {
 #define EFM32_V2_DI_OPA2CAL6         (EFM32_V2_DI + 0x1f8U) /* OPA2 Calibration Register for DRIVESTRENGTH 2, INCBW=0 */
 #define EFM32_V2_DI_OPA2CAL7         (EFM32_V2_DI + 0x1fcU) /* OPA2 Calibration Register for DRIVESTRENGTH 3, INCBW=0 */
 
-/* top 24 bits of eui */
-#define EFM32_V2_DI_EUI_ENERGYMICRO 0xd0cf5e
-
-/* -------------------------------------------------------------------------- */
-/* Constants                                                                  */
-/* -------------------------------------------------------------------------- */
+/* Top 24 bits of EUI */
+#define EFM32_V2_DI_EUI_ENERGYMICRO 0xd0cf5eU
 
 typedef struct efm32_device {
+	char *name;               /* Friendly device family name */
+	uint32_t msc_addr;        /* MSC Address */
 	uint8_t family_id;        /* Family for device matching */
 	bool has_radio;           /* Indicates a device has attached radio */
 	uint16_t flash_page_size; /* Flash page size */
-	char *name;               /* Friendly device family name */
-	uint32_t msc_addr;        /* MSC Address */
 	uint16_t user_data_size;  /* User Data (UD) region size */
 	uint16_t bootloader_size; /* Bootloader (BL) region size (may be 0 for no BL region) */
 	char *description;        /* Human-readable description */
@@ -274,73 +240,71 @@ typedef struct efm32_device {
 
 static const efm32_device_s efm32_devices[] = {
 	/*  First gen micros */
-	{71, false, 512, "EFM32G", 0x400c0000, 512, 0, "Gecko"},
-	{72, false, 2048, "EFM32GG", 0x400c0000, 4096, 0, "Giant Gecko"},
-	{73, false, 512, "EFM32TG", 0x400c0000, 512, 0, "Tiny Gecko"},
-	{74, false, 2048, "EFM32LG", 0x400c0000, 2048, 0, "Leopard Gecko"},
-	{75, false, 2048, "EFM32WG", 0x400c0000, 2048, 0, "Wonder Gecko"},
-	{76, false, 1024, "EFM32ZG", 0x400c0000, 1024, 0, "Zero Gecko"},
-	{77, false, 1024, "EFM32HG", 0x400c0000, 1024, 0, "Happy Gecko"},
+	{"EFM32G", 0x400c0000, 71, false, 512, 512, 0, "Gecko"},
+	{"EFM32GG", 0x400c0000, 72, false, 2048, 4096, 0, "Giant Gecko"},
+	{"EFM32TG", 0x400c0000, 73, false, 512, 512, 0, "Tiny Gecko"},
+	{"EFM32LG", 0x400c0000, 74, false, 2048, 2048, 0, "Leopard Gecko"},
+	{"EFM32WG", 0x400c0000, 75, false, 2048, 2048, 0, "Wonder Gecko"},
+	{"EFM32ZG", 0x400c0000, 76, false, 1024, 1024, 0, "Zero Gecko"},
+	{"EFM32HG", 0x400c0000, 77, false, 1024, 1024, 0, "Happy Gecko"},
 	/*  First (1.5) gen micro + radio */
-	{120, true, 2048, "EZR32WG", 0x400c0000, 2048, 0, "EZR Wonder Gecko"},
-	{121, true, 2048, "EZR32LG", 0x400c0000, 2048, 0, "EZR Leopard Gecko"},
-	{122, true, 1024, "EZR32HG", 0x400c0000, 1024, 0, "EZR Happy Gecko"},
+	{"EZR32WG", 0x400c0000, 120, true, 2048, 2048, 0, "EZR Wonder Gecko"},
+	{"EZR32LG", 0x400c0000, 121, true, 2048, 2048, 0, "EZR Leopard Gecko"},
+	{"EZR32HG", 0x400c0000, 122, true, 1024, 1024, 0, "EZR Happy Gecko"},
 	/*  Second gen micros */
-	{81, false, 2048, "EFM32PG1B", 0x400e0000, 2048, 10240, "Pearl Gecko"},
-	{83, false, 2048, "EFM32JG1B", 0x400e0000, 2048, 10240, "Jade Gecko"},
-	{85, false, 2048, "EFM32PG12B", 0x400e0000, 2048, 32768, "Pearl Gecko 12"},
-	{87, false, 2048, "EFM32JG12B", 0x400e0000, 2048, 32768, "Jade Gecko 12"},
+	{"EFM32PG1B", 0x400e0000, 81, false, 2048, 2048, 10240, "Pearl Gecko"},
+	{"EFM32JG1B", 0x400e0000, 83, false, 2048, 2048, 10240, "Jade Gecko"},
+	{"EFM32PG12B", 0x400e0000, 85, false, 2048, 2048, 32768, "Pearl Gecko 12"},
+	{"EFM32JG12B", 0x400e0000, 87, false, 2048, 2048, 32768, "Jade Gecko 12"},
 	/*  Second (2.5) gen micros, with re-located MSC */
-	{100, false, 4096, "EFM32GG11B", 0x40000000, 4096, 32768, "Giant Gecko 11"},
-	{103, false, 2048, "EFM32TG11B", 0x40000000, 2048, 18432, "Tiny Gecko 11"},
-	{106, false, 2048, "EFM32GG12B", 0x40000000, 2048, 32768, "Giant Gecko 12"},
+	{"EFM32GG11B", 0x40000000, 100, false, 4096, 4096, 32768, "Giant Gecko 11"},
+	{"EFM32TG11B", 0x40000000, 103, false, 2048, 2048, 18432, "Tiny Gecko 11"},
+	{"EFM32GG12B", 0x40000000, 106, false, 2048, 2048, 32768, "Giant Gecko 12"},
 	/*  Second gen devices micro + radio */
-	{16, true, 2048, "EFR32MG1P", 0x400e0000, 2048, 10240, "Mighty Gecko"},
-	{17, true, 2048, "EFR32MG1B", 0x400e0000, 2048, 10240, "Mighty Gecko"},
-	{18, true, 2048, "EFR32MG1V", 0x400e0000, 2048, 10240, "Mighty Gecko"},
-	{19, true, 2048, "EFR32BG1P", 0x400e0000, 2048, 10240, "Blue Gecko"},
-	{20, true, 2048, "EFR32BG1B", 0x400e0000, 2048, 10240, "Blue Gecko"},
-	{21, true, 2048, "EFR32BG1V", 0x400e0000, 2048, 10240, "Blue Gecko"},
-	{25, true, 2048, "EFR32FG1P", 0x400e0000, 2048, 10240, "Flex Gecko"},
-	{26, true, 2048, "EFR32FG1B", 0x400e0000, 2048, 10240, "Flex Gecko"},
-	{27, true, 2048, "EFR32FG1V", 0x400e0000, 2048, 10240, "Flex Gecko"},
-	{28, true, 2048, "EFR32MG12P", 0x400e0000, 2048, 32768, "Mighty Gecko"},
-	{29, true, 2048, "EFR32MG12B", 0x400e0000, 2048, 32768, "Mighty Gecko"},
-	{30, true, 2048, "EFR32MG12V", 0x400e0000, 2048, 32768, "Mighty Gecko"},
-	{31, true, 2048, "EFR32BG12P", 0x400e0000, 2048, 32768, "Blue Gecko"},
-	{32, true, 2048, "EFR32BG12B", 0x400e0000, 2048, 32768, "Blue Gecko"},
-	{33, true, 2048, "EFR32BG12V", 0x400e0000, 2048, 32768, "Blue Gecko"},
-	{37, true, 2048, "EFR32FG12P", 0x400e0000, 2048, 32768, "Flex Gecko"},
-	{38, true, 2048, "EFR32FG12B", 0x400e0000, 2048, 32768, "Flex Gecko"},
-	{39, true, 2048, "EFR32FG12V", 0x400e0000, 2048, 32768, "Flex Gecko"},
-	{40, true, 2048, "EFR32MG13P", 0x400e0000, 2048, 16384, "Mighty Gecko"},
-	{41, true, 2048, "EFR32MG13B", 0x400e0000, 2048, 16384, "Mighty Gecko"},
-	{42, true, 2048, "EFR32MG13V", 0x400e0000, 2048, 16384, "Mighty Gecko"},
-	{43, true, 2048, "EFR32BG13P", 0x400e0000, 2048, 16384, "Blue Gecko"},
-	{44, true, 2048, "EFR32BG13B", 0x400e0000, 2048, 16384, "Blue Gecko"},
-	{45, true, 2048, "EFR32BG13V", 0x400e0000, 2048, 16384, "Blue Gecko"},
-	{49, true, 2048, "EFR32FG13P", 0x400e0000, 2048, 16384, "Flex Gecko"},
-	{50, true, 2048, "EFR32FG13B", 0x400e0000, 2048, 16384, "Flex Gecko"},
-	{51, true, 2048, "EFR32FG13V", 0x400e0000, 2048, 16384, "Flex Gecko"},
-	{52, true, 2048, "EFR32MG14P", 0x400e0000, 2048, 16384, "Mighty Gecko"},
-	{53, true, 2048, "EFR32MG14B", 0x400e0000, 2048, 16384, "Mighty Gecko"},
-	{54, true, 2048, "EFR32MG14V", 0x400e0000, 2048, 16384, "Mighty Gecko"},
-	{55, true, 2048, "EFR32BG14P", 0x400e0000, 2048, 16384, "Blue Gecko"},
-	{56, true, 2048, "EFR32BG14B", 0x400e0000, 2048, 16384, "Blue Gecko"},
-	{57, true, 2048, "EFR32BG14V", 0x400e0000, 2048, 16384, "Blue Gecko"},
-	{61, true, 2048, "EFR32FG14P", 0x400e0000, 2048, 16384, "Flex Gecko"},
-	{62, true, 2048, "EFR32FG14B", 0x400e0000, 2048, 16384, "Flex Gecko"},
-	{63, true, 2048, "EFR32FG14V", 0x400e0000, 2048, 16384, "Flex Gecko"},
+	{"EFR32MG1P", 0x400e0000, 16, true, 2048, 2048, 10240, "Mighty Gecko"},
+	{"EFR32MG1B", 0x400e0000, 17, true, 2048, 2048, 10240, "Mighty Gecko"},
+	{"EFR32MG1V", 0x400e0000, 18, true, 2048, 2048, 10240, "Mighty Gecko"},
+	{"EFR32BG1P", 0x400e0000, 19, true, 2048, 2048, 10240, "Blue Gecko"},
+	{"EFR32BG1B", 0x400e0000, 20, true, 2048, 2048, 10240, "Blue Gecko"},
+	{"EFR32BG1V", 0x400e0000, 21, true, 2048, 2048, 10240, "Blue Gecko"},
+	{"EFR32FG1P", 0x400e0000, 25, true, 2048, 2048, 10240, "Flex Gecko"},
+	{"EFR32FG1B", 0x400e0000, 26, true, 2048, 2048, 10240, "Flex Gecko"},
+	{"EFR32FG1V", 0x400e0000, 27, true, 2048, 2048, 10240, "Flex Gecko"},
+	{"EFR32MG12P", 0x400e0000, 28, true, 2048, 2048, 32768, "Mighty Gecko"},
+	{"EFR32MG12B", 0x400e0000, 29, true, 2048, 2048, 32768, "Mighty Gecko"},
+	{"EFR32MG12V", 0x400e0000, 30, true, 2048, 2048, 32768, "Mighty Gecko"},
+	{"EFR32BG12P", 0x400e0000, 31, true, 2048, 2048, 32768, "Blue Gecko"},
+	{"EFR32BG12B", 0x400e0000, 32, true, 2048, 2048, 32768, "Blue Gecko"},
+	{"EFR32BG12V", 0x400e0000, 33, true, 2048, 2048, 32768, "Blue Gecko"},
+	{"EFR32FG12P", 0x400e0000, 37, true, 2048, 2048, 32768, "Flex Gecko"},
+	{"EFR32FG12B", 0x400e0000, 38, true, 2048, 2048, 32768, "Flex Gecko"},
+	{"EFR32FG12V", 0x400e0000, 39, true, 2048, 2048, 32768, "Flex Gecko"},
+	{"EFR32MG13P", 0x400e0000, 40, true, 2048, 2048, 16384, "Mighty Gecko"},
+	{"EFR32MG13B", 0x400e0000, 41, true, 2048, 2048, 16384, "Mighty Gecko"},
+	{"EFR32MG13V", 0x400e0000, 42, true, 2048, 2048, 16384, "Mighty Gecko"},
+	{"EFR32BG13P", 0x400e0000, 43, true, 2048, 2048, 16384, "Blue Gecko"},
+	{"EFR32BG13B", 0x400e0000, 44, true, 2048, 2048, 16384, "Blue Gecko"},
+	{"EFR32BG13V", 0x400e0000, 45, true, 2048, 2048, 16384, "Blue Gecko"},
+	{"EFR32FG13P", 0x400e0000, 49, true, 2048, 2048, 16384, "Flex Gecko"},
+	{"EFR32FG13B", 0x400e0000, 50, true, 2048, 2048, 16384, "Flex Gecko"},
+	{"EFR32FG13V", 0x400e0000, 51, true, 2048, 2048, 16384, "Flex Gecko"},
+	{"EFR32MG14P", 0x400e0000, 52, true, 2048, 2048, 16384, "Mighty Gecko"},
+	{"EFR32MG14B", 0x400e0000, 53, true, 2048, 2048, 16384, "Mighty Gecko"},
+	{"EFR32MG14V", 0x400e0000, 54, true, 2048, 2048, 16384, "Mighty Gecko"},
+	{"EFR32BG14P", 0x400e0000, 55, true, 2048, 2048, 16384, "Blue Gecko"},
+	{"EFR32BG14B", 0x400e0000, 56, true, 2048, 2048, 16384, "Blue Gecko"},
+	{"EFR32BG14V", 0x400e0000, 57, true, 2048, 2048, 16384, "Blue Gecko"},
+	{"EFR32FG14P", 0x400e0000, 61, true, 2048, 2048, 16384, "Flex Gecko"},
+	{"EFR32FG14B", 0x400e0000, 62, true, 2048, 2048, 16384, "Flex Gecko"},
+	{"EFR32FG14V", 0x400e0000, 63, true, 2048, 2048, 16384, "Flex Gecko"},
 };
 
-/* miscchip */
 typedef struct efm32_v2_di_miscchip {
 	uint8_t pincount;
 	uint8_t pkgtype;
 	uint8_t tempgrade;
 } efm32_v2_di_miscchip_s;
 
-/* pkgtype */
 typedef struct efm32_v2_di_pkgtype {
 	uint8_t pkgtype;
 	char *name;
@@ -350,83 +314,112 @@ static const efm32_v2_di_pkgtype_s efm32_v2_di_pkgtypes[] = {
 	{74, "WLCSP"}, /* WLCSP package */
 	{76, "BGA"},   /* BGA package */
 	{77, "QFN"},   /* QFN package */
-	{81, "QFxP"},  /* QFP package */
+	{81, "QFP"},   /* QFP package */
 };
 
-/* tempgrade */
 typedef struct efm32_v2_di_tempgrade {
 	uint8_t tempgrade;
 	char *name;
 } efm32_v2_di_tempgrade_s;
 
 static const efm32_v2_di_tempgrade_s efm32_v2_di_tempgrades[] = {
-	{0, "-40 to 85degC"},
-	{1, "-40 to 125degC"},
-	{2, "-40 to 105degC"},
-	{3, "0 to 70degC"},
+	{0, "-40-85"},
+	{1, "-40-125"},
+	{2, "-40-105"},
+	{3, "0-70"},
 };
 
-/* -------------------------------------------------------------------------- */
-/* Helper functions                                                           */
-/* -------------------------------------------------------------------------- */
+typedef struct efm32_priv {
+	char efm32_variant_string[60];
+	uint8_t di_version;
+	const efm32_device_s *device;
+} efm32_priv_s;
+
+static bool efm32_cmd_serial(target_s *target, int argc, const char **argv);
+static bool efm32_cmd_efm_info(target_s *target, int argc, const char **argv);
+static bool efm32_cmd_bootloader(target_s *target, int argc, const char **argv);
+
+static const command_s efm32_cmd_list[] = {
+	{"serial", efm32_cmd_serial, "Print unique device ID"},
+	{"efm_info", efm32_cmd_efm_info, "Prints information about the device"},
+	{"bootloader", efm32_cmd_bootloader, "Bootloader status in CLW0"},
+	{NULL, NULL, NULL},
+};
+
+static const uint16_t efm32_flash_write_stub[] = {
+#include "flashstub/efm32.stub"
+};
+
+static bool efm32_flash_erase(target_flash_s *flash, target_addr_t addr, size_t len);
+static bool efm32_flash_write(target_flash_s *flash, target_addr_t dest, const void *src, size_t len);
+static bool efm32_mass_erase(target_s *target, platform_timeout_s *print_progess);
 
 /* Reads the EFM32 Extended Unique Identifier EUI64 (V1) */
-static uint64_t efm32_v1_read_eui64(target_s *t)
+static uint64_t efm32_v1_read_eui64(target_s *target)
 {
-	return ((uint64_t)target_mem_read32(t, EFM32_V1_DI_EUI64_1) << 32U) | target_mem_read32(t, EFM32_V1_DI_EUI64_0);
+	return ((uint64_t)target_mem32_read32(target, EFM32_V1_DI_EUI64_1) << 32U) |
+		target_mem32_read32(target, EFM32_V1_DI_EUI64_0);
+}
+
+/* Reads the EFM32 Extended Unique Identifier EUI48 (V2) */
+static uint64_t efm32_v2_read_eui48(target_s *target)
+{
+	return ((uint64_t)target_mem32_read32(target, EFM32_V2_DI_EUI48H) << 32U) |
+		target_mem32_read32(target, EFM32_V2_DI_EUI48L);
 }
 
 /* Reads the Unique Number (DI V2 only) */
-static uint64_t efm32_v2_read_unique(target_s *t, uint8_t di_version)
+static uint64_t efm32_v2_read_unique(target_s *target, uint8_t di_version)
 {
 	if (di_version != 2)
 		return 0;
 
-	return ((uint64_t)target_mem_read32(t, EFM32_V2_DI_UNIQUEH) << 32U) | target_mem_read32(t, EFM32_V2_DI_UNIQUEL);
+	return ((uint64_t)target_mem32_read32(target, EFM32_V2_DI_UNIQUEH) << 32U) |
+		target_mem32_read32(target, EFM32_V2_DI_UNIQUEL);
 }
 
 /* Reads the EFM32 flash size in kiB */
-static uint16_t efm32_read_flash_size(target_s *t, uint8_t di_version)
+static uint16_t efm32_read_flash_size(target_s *target, uint8_t di_version)
 {
 	switch (di_version) {
 	case 1:
-		return target_mem_read16(t, EFM32_V1_DI_MEM_INFO_FLASH);
+		return target_mem32_read16(target, EFM32_V1_DI_MEM_INFO_FLASH);
 	case 2:
-		return target_mem_read32(t, EFM32_V2_DI_MSIZE) & 0xffffU;
+		return target_mem32_read32(target, EFM32_V2_DI_MSIZE) & 0xffffU;
 	default:
 		return 0;
 	}
 }
 
 /* Reads the EFM32 RAM size in kiB */
-static uint16_t efm32_read_ram_size(target_s *t, uint8_t di_version)
+static uint16_t efm32_read_ram_size(target_s *target, uint8_t di_version)
 {
 	switch (di_version) {
 	case 1:
-		return target_mem_read16(t, EFM32_V1_DI_MEM_INFO_RAM);
+		return target_mem32_read16(target, EFM32_V1_DI_MEM_INFO_RAM);
 	case 2:
-		return (target_mem_read32(t, EFM32_V2_DI_MSIZE) >> 16U) & 0xffffU;
+		return (target_mem32_read32(target, EFM32_V2_DI_MSIZE) >> 16U) & 0xffffU;
 	default:
 		return 0;
 	}
 }
 
-/**
+/*
  * Reads the EFM32 reported flash page size in bytes.  Note: This
  * driver ignores this value and uses a conservative hard-coded
  * value. There are errata on the value reported by the EFM32
  * eg. DI_101
  */
-static uint32_t efm32_flash_page_size(target_s *t, uint8_t di_version)
+static uint32_t efm32_flash_page_size(target_s *target, uint8_t di_version)
 {
 	uint8_t mem_info_page_size;
 
 	switch (di_version) {
 	case 1U:
-		mem_info_page_size = target_mem_read8(t, EFM32_V1_DI_MEM_INFO_PAGE_SIZE);
+		mem_info_page_size = target_mem32_read8(target, EFM32_V1_DI_MEM_INFO_PAGE_SIZE);
 		break;
 	case 2U:
-		mem_info_page_size = (target_mem_read32(t, EFM32_V2_DI_MEMINFO) >> 24U) & 0xffU;
+		mem_info_page_size = (target_mem32_read32(target, EFM32_V2_DI_MEMINFO) >> 24U) & 0xffU;
 		break;
 	default:
 		return 0;
@@ -436,84 +429,83 @@ static uint32_t efm32_flash_page_size(target_s *t, uint8_t di_version)
 }
 
 /* Reads the EFM32 Part Number */
-static uint16_t efm32_read_part_number(target_s *t, uint8_t di_version)
+static uint16_t efm32_read_part_number(target_s *target, uint8_t di_version)
 {
 	switch (di_version) {
 	case 1:
-		return target_mem_read8(t, EFM32_V1_DI_PART_NUMBER);
+		return target_mem32_read8(target, EFM32_V1_DI_PART_NUMBER);
 	case 2:
-		return target_mem_read32(t, EFM32_V2_DI_PART) & 0xffffU;
+		return target_mem32_read32(target, EFM32_V2_DI_PART) & 0xffffU;
 	default:
 		return 0;
 	}
 }
 
 /* Reads the EFM32 Part Family */
-static uint8_t efm32_read_part_family(target_s *t, uint8_t di_version)
+static uint8_t efm32_read_part_family(target_s *target, uint8_t di_version)
 {
 	switch (di_version) {
 	case 1:
-		return target_mem_read8(t, EFM32_V1_DI_PART_FAMILY);
+		return target_mem32_read8(target, EFM32_V1_DI_PART_FAMILY);
 	case 2:
-		return (target_mem_read32(t, EFM32_V2_DI_PART) >> 16U) & 0xffU;
+		return (target_mem32_read32(target, EFM32_V2_DI_PART) >> 16U) & 0xffU;
 	default:
 		return 0;
 	}
 }
 
 /* Reads the EFM32 Radio part number (EZR parts with V1 DI only) */
-static uint16_t efm32_read_radio_part_number(target_s *t, uint8_t di_version)
+static uint16_t efm32_read_radio_part_number(target_s *target, uint8_t di_version)
 {
 	switch (di_version) {
 	case 1:
-		return target_mem_read16(t, EFM32_V1_DI_RADIO_OPN);
+		return target_mem32_read16(target, EFM32_V1_DI_RADIO_OPN);
 	default:
 		return 0;
 	}
 }
 
 /* Reads the EFM32 Misc. Chip definitions */
-static efm32_v2_di_miscchip_s efm32_v2_read_miscchip(target_s *t, uint8_t di_version)
+static efm32_v2_di_miscchip_s efm32_v2_read_miscchip(target_s *target, uint8_t di_version)
 {
 	efm32_v2_di_miscchip_s miscchip = {0};
 
 	switch (di_version) {
 	case 2: {
-		const uint32_t meminfo = target_mem_read32(t, EFM32_V2_DI_MEMINFO);
+		const uint32_t meminfo = target_mem32_read32(target, EFM32_V2_DI_MEMINFO);
 		miscchip.pincount = (meminfo >> 16U) & 0xffU;
 		miscchip.pkgtype = (meminfo >> 8U) & 0xffU;
 		miscchip.tempgrade = (meminfo >> 0U) & 0xffU;
+		break;
 	}
+	default:
+		break;
 	}
 
 	return miscchip;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Shared Functions                                                           */
-/* -------------------------------------------------------------------------- */
-
-static void efm32_add_flash(target_s *t, target_addr_t addr, size_t length, size_t page_size)
+static void efm32_add_flash(target_s *target, target_addr_t addr, size_t length, size_t page_size)
 {
-	target_flash_s *f = calloc(1, sizeof(*f));
-	if (!f) { /* calloc failed: heap exhaustion */
+	target_flash_s *flash = calloc(1, sizeof(*flash));
+	if (!flash) { /* calloc failed: heap exhaustion */
 		DEBUG_ERROR("calloc: failed in %s\n", __func__);
 		return;
 	}
 
-	f->start = addr;
-	f->length = length;
-	f->blocksize = page_size;
-	f->erase = efm32_flash_erase;
-	f->write = efm32_flash_write;
-	f->writesize = page_size;
-	target_add_flash(t, f);
+	flash->start = addr;
+	flash->length = length;
+	flash->blocksize = page_size;
+	flash->erase = efm32_flash_erase;
+	flash->write = efm32_flash_write;
+	flash->writesize = page_size;
+	target_add_flash(target, flash);
 }
 
 /* Lookup device */
-static efm32_device_s const *efm32_get_device(target_s *t, uint8_t di_version)
+static efm32_device_s const *efm32_get_device(target_s *target, uint8_t di_version)
 {
-	uint8_t part_family = efm32_read_part_family(t, di_version);
+	uint8_t part_family = efm32_read_part_family(target, di_version);
 
 	/* Search for family */
 	for (size_t i = 0; i < (sizeof(efm32_devices) / sizeof(efm32_device_s)); i++) {
@@ -526,23 +518,19 @@ static efm32_device_s const *efm32_get_device(target_s *t, uint8_t di_version)
 	return NULL;
 }
 
-/* Probe */
-typedef struct efm32_priv {
-	char efm32_variant_string[60];
-	uint8_t di_version;
-	const efm32_device_s *device;
-} efm32_priv_s;
-
-bool efm32_probe(target_s *t)
+bool efm32_probe(target_s *target)
 {
-	/* Check if the OUI in the EUI is silabs or energymicro.
-	 * Use this to identify the Device Identification (DI) version */
-	uint8_t di_version = 1;
-	uint64_t oui24 = ((efm32_v1_read_eui64(t) >> 40U) & 0xffffffU);
-	if (oui24 == EFM32_V1_DI_EUI_SILABS) {
+	/*
+	 * Check if the OUI in the EUI is SiLabs or EnergyMicro.
+	 * Use this to identify the Device Identification (DI) version
+	 */
+	uint8_t di_version;
+	const uint32_t oui24_v1 = (efm32_v1_read_eui64(target) >> 40U) & 0xffffffU;
+	const uint32_t oui24_v2 = (efm32_v2_read_eui48(target) >> 24U) & 0xffffffU;
+	if (oui24_v1 == EFM32_V1_DI_EUI_SILABS) {
 		/* Device Identification (DI) version 1 */
 		di_version = 1;
-	} else if (oui24 == EFM32_V2_DI_EUI_ENERGYMICRO) {
+	} else if (oui24_v2 == EFM32_V2_DI_EUI_ENERGYMICRO) {
 		/* Device Identification (DI) version 2 */
 		di_version = 2;
 	} else {
@@ -551,17 +539,17 @@ bool efm32_probe(target_s *t)
 	}
 
 	/* Read the part family, and reject if unknown */
-	efm32_device_s const *device = efm32_get_device(t, di_version);
+	efm32_device_s const *device = efm32_get_device(target, di_version);
 	if (!device)
 		return false;
 
-	t->mass_erase = efm32_mass_erase;
-	uint16_t part_number = efm32_read_part_number(t, di_version);
+	target->mass_erase = efm32_mass_erase;
+	uint16_t part_number = efm32_read_part_number(target, di_version);
 
 	/* Read memory sizes, convert to bytes */
-	uint16_t flash_kib = efm32_read_flash_size(t, di_version);
+	const uint16_t flash_kib = efm32_read_flash_size(target, di_version);
 	uint32_t flash_size = flash_kib * 0x400U;
-	uint16_t ram_kib = efm32_read_ram_size(t, di_version);
+	const uint16_t ram_kib = efm32_read_ram_size(target, di_version);
 	uint32_t ram_size = ram_kib * 0x400U;
 	uint32_t flash_page_size = device->flash_page_size;
 
@@ -570,7 +558,7 @@ bool efm32_probe(target_s *t)
 		DEBUG_ERROR("calloc: failed in %s\n", __func__);
 		return false;
 	}
-	t->target_storage = (void *)priv_storage;
+	target->target_storage = (void *)priv_storage;
 
 	priv_storage->di_version = di_version;
 	priv_storage->device = device;
@@ -579,153 +567,143 @@ bool efm32_probe(target_s *t)
 		device->name, part_number, flash_kib, device->description);
 
 	/* Setup Target */
-	t->target_options |= CORTEXM_TOPT_INHIBIT_NRST;
-	t->driver = priv_storage->efm32_variant_string;
-	tc_printf(t, "flash size %u page size %u\n", flash_size, flash_page_size);
+	target->target_options |= TOPT_INHIBIT_NRST;
+	target->driver = priv_storage->efm32_variant_string;
+	tc_printf(target, "flash size %" PRIu32 " page size %" PRIu32 "\n", flash_size, flash_page_size);
 
-	target_add_ram(t, SRAM_BASE, ram_size);
-	efm32_add_flash(t, 0x00000000, flash_size, flash_page_size);
+	target_add_ram32(target, SRAM_BASE, ram_size);
+	efm32_add_flash(target, 0x00000000, flash_size, flash_page_size);
 	if (device->user_data_size) { /* optional User Data (UD) section */
-		efm32_add_flash(t, 0x0fe00000, device->user_data_size, flash_page_size);
+		efm32_add_flash(target, 0x0fe00000, device->user_data_size, flash_page_size);
 	}
 	if (device->bootloader_size) { /* optional Bootloader (BL) section */
-		efm32_add_flash(t, 0x0fe10000, device->bootloader_size, flash_page_size);
+		efm32_add_flash(target, 0x0fe10000, device->bootloader_size, flash_page_size);
 	}
 
-	target_add_commands(t, efm32_cmd_list, "EFM32");
+	target_add_commands(target, efm32_cmd_list, "EFM32");
 
 	return true;
 }
 
 /* Erase flash row by row */
-static bool efm32_flash_erase(target_flash_s *f, target_addr_t addr, size_t len)
+static bool efm32_flash_erase(target_flash_s *const flash, const target_addr_t addr, const size_t len)
 {
-	target_s *t = f->t;
-
-	efm32_priv_s *priv_storage = (efm32_priv_s *)t->target_storage;
-	if (!priv_storage || !priv_storage->device)
+	(void)len;
+	target_s *const target = flash->t;
+	const efm32_priv_s *const priv = (const efm32_priv_s *)target->target_storage;
+	if (!priv || !priv->device)
 		return false;
 
-	uint32_t msc = priv_storage->device->msc_addr;
+	const uint32_t msc = priv->device->msc_addr;
 
 	/* Unlock */
-	target_mem_write32(t, EFM32_MSC_LOCK(msc), EFM32_MSC_LOCK_LOCKKEY);
+	target_mem32_write32(target, EFM32_MSC_LOCK(msc), EFM32_MSC_LOCK_LOCKKEY);
 
 	/* Set WREN bit to enable MSC write and erase functionality */
-	target_mem_write32(t, EFM32_MSC_WRITECTRL(msc), 1);
+	target_mem32_write32(target, EFM32_MSC_WRITECTRL(msc), 1);
 
-	while (len) {
-		/* Write address of first word in row to erase it */
-		target_mem_write32(t, EFM32_MSC_ADDRB(msc), addr);
-		target_mem_write32(t, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_LADDRIM);
+	/* Write address of first word in row to erase it */
+	target_mem32_write32(target, EFM32_MSC_ADDRB(msc), addr);
+	target_mem32_write32(target, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_LADDRIM);
 
-		/* Issue the erase command */
-		target_mem_write32(t, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_ERASEPAGE);
+	/* Issue the erase command */
+	target_mem32_write32(target, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_ERASEPAGE);
 
-		/* Poll MSC Busy */
-		while ((target_mem_read32(t, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
-			if (target_check_error(t))
-				return false;
-		}
-
-		addr += f->blocksize;
-		if (len > f->blocksize)
-			len -= f->blocksize;
-		else
-			len = 0;
+	/* Poll MSC Busy */
+	while ((target_mem32_read32(target, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
+		if (target_check_error(target))
+			return false;
 	}
 
 	return true;
 }
 
 /* Write flash page by page */
-static bool efm32_flash_write(target_flash_s *f, target_addr_t dest, const void *src, size_t len)
+static bool efm32_flash_write(target_flash_s *flash, target_addr_t dest, const void *src, size_t len)
 {
 	(void)len;
 
-	target_s *t = f->t;
+	target_s *target = flash->t;
 
-	efm32_priv_s *priv_storage = (efm32_priv_s *)t->target_storage;
+	efm32_priv_s *priv_storage = (efm32_priv_s *)target->target_storage;
 	if (!priv_storage || !priv_storage->device)
 		return false;
 
 	/* Write flashloader */
-	target_mem_write(t, SRAM_BASE, efm32_flash_write_stub, sizeof(efm32_flash_write_stub));
+	target_mem32_write(target, SRAM_BASE, efm32_flash_write_stub, sizeof(efm32_flash_write_stub));
 	/* Write Buffer */
-	target_mem_write(t, STUB_BUFFER_BASE, src, len);
+	target_mem32_write(target, STUB_BUFFER_BASE, src, len);
 	/* Run flashloader */
-	const bool ret = cortexm_run_stub(t, SRAM_BASE, dest, STUB_BUFFER_BASE, len, priv_storage->device->msc_addr) == 0;
+	const bool ret = cortexm_run_stub(target, SRAM_BASE, dest, STUB_BUFFER_BASE, len, priv_storage->device->msc_addr);
 
-#ifdef ENABLE_DEBUG
+#if ENABLE_DEBUG == 1
 	/* Check the MSC_IF */
 	uint32_t msc = priv_storage->device->msc_addr;
-	uint32_t msc_if = target_mem_read32(t, EFM32_MSC_IF(msc));
+	uint32_t msc_if = target_mem32_read32(target, EFM32_MSC_IF(msc));
 	DEBUG_INFO("EFM32: Flash write done MSC_IF=%08" PRIx32 "\n", msc_if);
 #endif
 	return ret;
 }
 
 /* Uses the MSC ERASEMAIN0/1 command to erase the entire flash */
-static bool efm32_mass_erase(target_s *t)
+static bool efm32_mass_erase(target_s *const target, platform_timeout_s *const print_progess)
 {
-	efm32_priv_s *priv_storage = (efm32_priv_s *)t->target_storage;
+	efm32_priv_s *priv_storage = (efm32_priv_s *)target->target_storage;
 	if (!priv_storage || !priv_storage->device)
 		return false;
 
 	if (priv_storage->device->family_id == 71 || priv_storage->device->family_id == 73) {
 		/* original Gecko and Tiny Gecko families don't support mass erase */
-		tc_printf(t, "This device does not support mass erase through MSC.\n");
+		tc_printf(target, "This device does not support mass erase through MSC.\n");
 		return false;
 	}
 
 	uint32_t msc = priv_storage->device->msc_addr;
 
-	uint16_t flash_kib = efm32_read_flash_size(t, priv_storage->di_version);
+	uint16_t flash_kib = efm32_read_flash_size(target, priv_storage->di_version);
 
 	/* Set WREN bit to enable MSC write and erase functionality */
-	target_mem_write32(t, EFM32_MSC_WRITECTRL(msc), 1);
+	target_mem32_write32(target, EFM32_MSC_WRITECTRL(msc), 1);
 
 	/* Unlock mass erase */
-	target_mem_write32(t, EFM32_MSC_MASSLOCK(msc), EFM32_MSC_MASSLOCK_LOCKKEY);
+	target_mem32_write32(target, EFM32_MSC_MASSLOCK(msc), EFM32_MSC_MASSLOCK_LOCKKEY);
 
 	/* Erase operation */
-	target_mem_write32(t, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_ERASEMAIN0);
+	target_mem32_write32(target, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_ERASEMAIN0);
 
-	platform_timeout_s timeout;
-	platform_timeout_set(&timeout, 500);
 	/* Poll MSC Busy */
-	while ((target_mem_read32(t, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
-		if (target_check_error(t))
+	while ((target_mem32_read32(target, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
+		if (target_check_error(target))
 			return false;
-		target_print_progress(&timeout);
+		target_print_progress(print_progess);
 	}
 
 	/* Parts with >= 512 kiB flash have 2 mass erase regions */
-	if (flash_kib >= 512) {
+	if (flash_kib >= 512U) {
 		/* Erase operation */
-		target_mem_write32(t, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_ERASEMAIN1);
+		target_mem32_write32(target, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_ERASEMAIN1);
 
 		/* Poll MSC Busy */
-		while ((target_mem_read32(t, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
-			if (target_check_error(t))
+		while ((target_mem32_read32(target, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
+			if (target_check_error(target))
 				return false;
-			target_print_progress(&timeout);
+			target_print_progress(print_progess);
 		}
 	}
 
 	/* Relock mass erase */
-	target_mem_write32(t, EFM32_MSC_MASSLOCK(msc), 0);
+	target_mem32_write32(target, EFM32_MSC_MASSLOCK(msc), 0);
 
 	return true;
 }
 
 /* Reads the 40-bit unique number */
-static bool efm32_cmd_serial(target_s *t, int argc, const char **argv)
+static bool efm32_cmd_serial(target_s *target, int argc, const char **argv)
 {
 	(void)argc;
 	(void)argv;
 
-	efm32_priv_s *priv_storage = (efm32_priv_s *)t->target_storage;
+	efm32_priv_s *priv_storage = (efm32_priv_s *)target->target_storage;
 	if (!priv_storage)
 		return false;
 
@@ -735,31 +713,31 @@ static bool efm32_cmd_serial(target_s *t, int argc, const char **argv)
 	switch (di_version) {
 	case 1:
 		/* Read the eui */
-		unique = efm32_v1_read_eui64(t);
+		unique = efm32_v1_read_eui64(target);
 		break;
 
 	case 2:
 		/* Read unique number */
-		unique = efm32_v2_read_unique(t, di_version);
+		unique = efm32_v2_read_unique(target, di_version);
 		break;
 
 	default:
-		tc_printf(t, "Bad DI version %hhu! This driver doesn't know about this DI version\n", di_version);
+		tc_printf(target, "Bad DI version %u! This driver doesn't know about this DI version\n", di_version);
 		return false;
 	}
 
-	tc_printf(t, "Unique Number: 0x%016llx\n", unique);
+	tc_printf(target, "Unique Number: 0x%08" PRIx32 "%08" PRIx32 "\n", (uint32_t)(unique >> 32U), (uint32_t)unique);
 
 	return true;
 }
 
 /* Prints various information we know about the device */
-static bool efm32_cmd_efm_info(target_s *t, int argc, const char **argv)
+static bool efm32_cmd_efm_info(target_s *target, int argc, const char **argv)
 {
 	(void)argc;
 	(void)argv;
 
-	efm32_priv_s *priv_storage = (efm32_priv_s *)t->target_storage;
+	efm32_priv_s *priv_storage = (efm32_priv_s *)target->target_storage;
 	if (!priv_storage || !priv_storage->device)
 		return false;
 
@@ -768,90 +746,90 @@ static bool efm32_cmd_efm_info(target_s *t, int argc, const char **argv)
 
 	switch (di_version) {
 	case 1:
-		tc_printf(t, "DI version 1 (silabs remix?) base 0x%08" PRIx32 "\n\n", EFM32_V1_DI);
+		tc_printf(target, "DI version 1 (silabs remix?) base 0x%08" PRIx32 "\n\n", EFM32_V1_DI);
 		break;
 
 	case 2:
-		tc_printf(t, "DI version 2 (energy micro remix?) base 0x%08" PRIx32 "\n\n", EFM32_V2_DI);
+		tc_printf(target, "DI version 2 (energy micro remix?) base 0x%08" PRIx32 "\n\n", EFM32_V2_DI);
 		break;
 
 	default:
-		tc_printf(t, "Bad DI version %hhu! This driver doesn't know about this DI version\n", di_version);
+		tc_printf(target, "Bad DI version %u! This driver doesn't know about this DI version\n", di_version);
 		return false;
 	}
 
 	/* lookup device and part number */
-	uint16_t part_number = efm32_read_part_number(t, di_version);
+	uint16_t part_number = efm32_read_part_number(target, di_version);
 
 	/* Read memory sizes, convert to bytes */
-	uint16_t flash_kib = efm32_read_flash_size(t, di_version);
-	uint16_t ram_kib = efm32_read_ram_size(t, di_version);
-	uint32_t flash_page_size_reported = efm32_flash_page_size(t, di_version);
+	uint16_t flash_kib = efm32_read_flash_size(target, di_version);
+	uint16_t ram_kib = efm32_read_ram_size(target, di_version);
+	uint32_t flash_page_size_reported = efm32_flash_page_size(target, di_version);
 	uint32_t flash_page_size = device->flash_page_size;
 
-	tc_printf(t, "%s %hu F%hu = %s %hukiB flash, %hukiB ram\n", device->name, part_number, flash_kib,
+	tc_printf(target, "%s %hu F%hu = %s %hukiB flash, %hukiB ram\n", device->name, part_number, flash_kib,
 		device->description, flash_kib, ram_kib);
-	tc_printf(t, "Device says flash page size is %u bytes, we're using %u bytes\n", flash_page_size_reported,
-		flash_page_size);
+	tc_printf(target, "Device says flash page size is %" PRIu32 " bytes, we're using %" PRIu32 " bytes\n",
+		flash_page_size_reported, flash_page_size);
 	if (flash_page_size_reported < flash_page_size) {
-		tc_printf(t, "This is bad, flash writes may be corrupted\n");
+		tc_printf(target, "This is bad, flash writes may be corrupted\n");
 	}
-	tc_printf(t, "\n");
+	tc_printf(target, "\n");
 
 	if (di_version == 2) {
-		efm32_v2_di_miscchip_s miscchip = efm32_v2_read_miscchip(t, di_version);
+		efm32_v2_di_miscchip_s miscchip = efm32_v2_read_miscchip(target, di_version);
 		efm32_v2_di_pkgtype_s const *pkgtype = NULL;
 		efm32_v2_di_tempgrade_s const *tempgrade;
 
-		for (size_t i = 0; i < (sizeof(efm32_v2_di_pkgtypes) / sizeof(efm32_v2_di_pkgtype_s)); i++) {
+		for (size_t i = 0; i < ARRAY_LENGTH(efm32_v2_di_pkgtypes); i++) {
 			if (efm32_v2_di_pkgtypes[i].pkgtype == miscchip.pkgtype) {
 				pkgtype = &efm32_v2_di_pkgtypes[i];
 			}
 		}
-		for (size_t i = 0; i < (sizeof(efm32_v2_di_tempgrades) / sizeof(efm32_v2_di_tempgrade_s)); i++) {
+		for (size_t i = 0; i < ARRAY_LENGTH(efm32_v2_di_tempgrades); i++) {
 			if (efm32_v2_di_tempgrades[i].tempgrade == miscchip.tempgrade) {
 				tempgrade = &efm32_v2_di_tempgrades[i];
 			}
 		}
 
-		tc_printf(t, "Package %s %hhu pins\n", pkgtype->name, miscchip.pincount);
-		tc_printf(t, "Temperature grade %s\n", tempgrade->name);
-		tc_printf(t, "\n");
+		tc_printf(target, "Package %s %u pins\n", pkgtype->name, miscchip.pincount);
+		tc_printf(target, "Temperature grade %s°C\n", tempgrade->name);
+		tc_printf(target, "\n");
 	}
 
 	if (di_version == 1 && device->has_radio) {
-		uint16_t radio_number = efm32_read_radio_part_number(t, di_version); /* on-chip radio */
-		tc_printf(t, "Radio si%hu\n", radio_number);
-		tc_printf(t, "\n");
+		uint16_t radio_number = efm32_read_radio_part_number(target, di_version); /* on-chip radio */
+		tc_printf(target, "Radio si%hu\n", radio_number);
+		tc_printf(target, "\n");
 	}
 
 	return true;
 }
 
-/**
+/*
  * Bootloader status in CLW0, if applicable.
  *
  * This is a bit in flash, so it is possible to clear it only once.
  */
-static bool efm32_cmd_bootloader(target_s *t, int argc, const char **argv)
+static bool efm32_cmd_bootloader(target_s *target, int argc, const char **argv)
 {
 	/* lookup device and part number */
-	efm32_priv_s *priv_storage = (efm32_priv_s *)t->target_storage;
+	efm32_priv_s *priv_storage = (efm32_priv_s *)target->target_storage;
 	if (!priv_storage || !priv_storage->device)
 		return false;
 
 	uint32_t msc = priv_storage->device->msc_addr;
 
 	if (priv_storage->device->bootloader_size == 0) {
-		tc_printf(t, "This device has no bootloader.\n");
+		tc_printf(target, "This device has no bootloader.\n");
 		return false;
 	}
 
-	uint32_t clw0 = target_mem_read32(t, EFM32_LOCK_BITS_CLW0);
+	uint32_t clw0 = target_mem32_read32(target, EFM32_LOCK_BITS_CLW0);
 
 	if (argc == 1) {
 		const bool bootloader_status = clw0 & EFM32_CLW0_BOOTLOADER_ENABLE;
-		tc_printf(t, "Bootloader %s\n", bootloader_status ? "enabled" : "disabled");
+		tc_printf(target, "Bootloader %s\n", bootloader_status ? "enabled" : "disabled");
 		return true;
 	}
 
@@ -862,22 +840,22 @@ static bool efm32_cmd_bootloader(target_s *t, int argc, const char **argv)
 		clw0 &= ~EFM32_CLW0_BOOTLOADER_ENABLE;
 
 	/* Unlock */
-	target_mem_write32(t, EFM32_MSC_LOCK(msc), EFM32_MSC_LOCK_LOCKKEY);
+	target_mem32_write32(target, EFM32_MSC_LOCK(msc), EFM32_MSC_LOCK_LOCKKEY);
 
 	/* Set WREN bit to enable MSC write and erase functionality */
-	target_mem_write32(t, EFM32_MSC_WRITECTRL(msc), 1);
+	target_mem32_write32(target, EFM32_MSC_WRITECTRL(msc), 1);
 
 	/* Write address of CLW0 */
-	target_mem_write32(t, EFM32_MSC_ADDRB(msc), EFM32_LOCK_BITS_CLW0);
-	target_mem_write32(t, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_LADDRIM);
+	target_mem32_write32(target, EFM32_MSC_ADDRB(msc), EFM32_LOCK_BITS_CLW0);
+	target_mem32_write32(target, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_LADDRIM);
 
 	/* Issue the write */
-	target_mem_write32(t, EFM32_MSC_WDATA(msc), clw0);
-	target_mem_write32(t, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_WRITEONCE);
+	target_mem32_write32(target, EFM32_MSC_WDATA(msc), clw0);
+	target_mem32_write32(target, EFM32_MSC_WRITECMD(msc), EFM32_MSC_WRITECMD_WRITEONCE);
 
 	/* Poll MSC Busy */
-	while ((target_mem_read32(t, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
-		if (target_check_error(t))
+	while ((target_mem32_read32(target, EFM32_MSC_STATUS(msc)) & EFM32_MSC_STATUS_BUSY)) {
+		if (target_check_error(target))
 			return false;
 	}
 
@@ -926,7 +904,7 @@ static bool efm32_cmd_bootloader(target_s *t, int argc, const char **argv)
 
 #define CMDKEY 0xcfacc118U
 
-static bool efm32_aap_mass_erase(target_s *t);
+static bool efm32_aap_mass_erase(target_s *target, platform_timeout_s *print_progess);
 
 /* AAP Probe */
 typedef struct efm32_aap_priv {
@@ -945,35 +923,36 @@ bool efm32_aap_probe(adiv5_access_port_s *ap)
 	uint16_t aap_revision = (uint16_t)((ap->idr & 0xf0000000U) >> 28U);
 
 	/* New target */
-	target_s *t = target_new();
-	if (!t) {
+	target_s *target = target_new();
+	if (!target) {
 		return false;
 	}
 
-	t->mass_erase = efm32_aap_mass_erase;
+	target->enter_flash_mode = target_enter_flash_mode_stub;
+	target->mass_erase = efm32_aap_mass_erase;
 
 	adiv5_ap_ref(ap);
-	t->priv = ap;
-	t->priv_free = (void *)adiv5_ap_unref;
+	target->priv = ap;
+	target->priv_free = (priv_free_func)adiv5_ap_unref;
 
 	/* Read status */
 	DEBUG_INFO("EFM32: AAP STATUS=%08" PRIx32 "\n", adiv5_ap_read(ap, AAP_STATUS));
 
 	efm32_aap_priv_s *priv_storage = calloc(1, sizeof(*priv_storage));
-	sprintf(priv_storage->aap_driver_string, "EFM32 Authentication Access Port rev.%hu", aap_revision);
-	t->driver = priv_storage->aap_driver_string;
-	t->regs_size = 0;
+	snprintf(priv_storage->aap_driver_string, sizeof(priv_storage->aap_driver_string),
+		"EFM32 Authentication Access Port rev.%hu", aap_revision);
+	target->driver = priv_storage->aap_driver_string;
+	target->regs_size = 0;
 
 	return true;
 }
 
-static bool efm32_aap_mass_erase(target_s *t)
+static bool efm32_aap_mass_erase(target_s *const target, platform_timeout_s *const print_progess)
 {
-	adiv5_access_port_s *ap = t->priv;
-	uint32_t status;
+	adiv5_access_port_s *ap = cortex_ap(target);
 
 	/* Read status */
-	status = adiv5_ap_read(ap, AAP_STATUS);
+	uint32_t status = adiv5_ap_read(ap, AAP_STATUS);
 	DEBUG_INFO("EFM32: AAP STATUS=%08" PRIx32 "\n", status);
 
 	if (status & AAP_STATUS_ERASEBUSY) {
@@ -984,14 +963,12 @@ static bool efm32_aap_mass_erase(target_s *t)
 
 	DEBUG_INFO("EFM32: Issuing DEVICEERASE...\n");
 	adiv5_ap_write(ap, AAP_CMDKEY, CMDKEY);
-	adiv5_ap_write(ap, AAP_CMD, 1);
+	adiv5_ap_write(ap, AAP_CMD, 1U);
 
-	platform_timeout_s timeout;
-	platform_timeout_set(&timeout, 500);
 	/* Read until 0, probably should have a timeout here... */
 	do {
 		status = adiv5_ap_read(ap, AAP_STATUS);
-		target_print_progress(&timeout);
+		target_print_progress(print_progess);
 	} while (status & AAP_STATUS_ERASEBUSY);
 
 	/* Read status */

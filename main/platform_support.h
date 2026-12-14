@@ -2,6 +2,8 @@
  * This file is part of the Black Magic Debug project.
  *
  * Copyright (C) 2015 Gareth McMullin <gareth@blacksphere.co.nz>
+ * Copyright (C) 2022-2026 1BitSquared <info@1bitsquared.com>
+ * Modified by Rachel Mant <git@dragonmux.network>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -24,21 +26,25 @@
 #error "Include 'general.h' instead"
 #endif
 
-#if PC_HOSTED == 0
+#if CONFIG_BMDA == 0
 #include "stdio_newlib.h"
 #endif
 #include "target.h"
 #include "spi_types.h"
 
-#if PC_HOSTED == 1
+#if CONFIG_BMDA == 1
 void platform_init(int argc, char **argv);
 void platform_pace_poll(void);
+
+#define BMD_CONST_FUNC
 #else
 void platform_init(void);
 
-inline void platform_pace_poll(void)
+static inline void platform_pace_poll(void)
 {
 }
+
+#define BMD_CONST_FUNC __attribute__((const))
 #endif
 
 typedef struct platform_timeout platform_timeout_s;
@@ -50,8 +56,13 @@ void platform_delay(uint32_t ms);
 
 extern bool connect_assert_nrst;
 uint32_t platform_target_voltage_sense(void);
+/*
+ * Sample the voltage (Vref aka Vtgt) at which the target is presumably powered,
+ * then format as a string with static storage duration and return a pointer;
+ * or if platform ADC not implemented, then return the fixed string "Unknown".
+ */
 const char *platform_target_voltage(void);
-int platform_hwversion(void);
+int platform_hwversion(void) BMD_CONST_FUNC;
 void platform_nrst_set_val(bool assert);
 bool platform_nrst_get_val(void);
 bool platform_target_get_power(void);
@@ -61,13 +72,16 @@ void platform_max_frequency_set(uint32_t frequency);
 uint32_t platform_max_frequency_get(void);
 
 void platform_target_clk_output_enable(bool enable);
+void platform_ospeed_update(uint32_t frequency);
 
-#if PC_HOSTED == 0
 bool platform_spi_init(spi_bus_e bus);
 bool platform_spi_deinit(spi_bus_e bus);
 
 bool platform_spi_chip_select(uint8_t device_select);
 uint8_t platform_spi_xfer(spi_bus_e bus, uint8_t value);
+
+#ifdef PLATFORM_IDENT_DYNAMIC
+const char *platform_ident(void);
 #endif
 
 #endif /* INCLUDE_PLATFORM_SUPPORT_H */

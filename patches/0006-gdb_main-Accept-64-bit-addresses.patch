@@ -1,0 +1,175 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] gdb_main: Accept 64-bit addresses in m, M, X and Z packets
+
+On a 32-bit probe read_hex32() uses strtoul(), which saturates a 64-bit
+address such as 0xffffff8000081130 at 0xffffffff, so memory access and
+breakpoints at AArch64 kernel addresses went to the wrong place
+("cortexa_armv8_mem_read: Failed at 0xffffffff"). Parse addresses with
+strtoull() and use the 64-bit memory and breakpoint functions.
+---
+diff --git a/main/hex_utils.h b/main/hex_utils.h
+--- a/main/hex_utils.h
++++ b/main/hex_utils.h
+@@ -42,12 +42,19 @@
+ #define READ_HEX_NO_FOLLOW '\xff'
+ 
+ bool read_unum32(const char *input, const char **rest, uint32_t *val, char follow, int base);
++bool read_unum64(const char *input, const char **rest, uint64_t *val, char follow, int base);
+ 
+ static inline bool read_hex32(const char *input, const char **rest, uint32_t *val, char follow)
+ {
+ 	return read_unum32(input, rest, val, follow, 16);
+ }
+ 
++/* For addresses: on a 32-bit probe read_hex32() saturates a 64-bit address at 0xffffffff */
++static inline bool read_hex64(const char *input, const char **rest, uint64_t *val, char follow)
++{
++	return read_unum64(input, rest, val, follow, 16);
++}
++
+ static inline bool read_dec32(const char *input, const char **rest, uint32_t *val, char follow)
+ {
+ 	return read_unum32(input, rest, val, follow, 10);
+diff --git a/main/hex_utils.c b/main/hex_utils.c
+--- a/main/hex_utils.c
++++ b/main/hex_utils.c
+@@ -127,3 +127,22 @@
+ 		*val = result;
+ 	return true;
+ }
++
++bool read_unum64(const char *input, const char **rest, uint64_t *val, char follow, int base)
++{
++	char *end = NULL;
++	const uint64_t result = strtoull(input, &end, base);
++	if (end == NULL || end == input)
++		return false;
++	if (follow != READ_HEX_NO_FOLLOW) {
++		if (*end == follow)
++			end++;
++		else
++			return false;
++	}
++	if (rest)
++		*rest = end;
++	if (val)
++		*val = result;
++	return true;
++}
+diff --git a/main/gdb_main.c b/main/gdb_main.c
+--- a/main/gdb_main.c
++++ b/main/gdb_main.c
+@@ -142,16 +142,17 @@
+ 		break;
+ 	}
+ 	case 'm': { /* 'm addr,len': Read len bytes from addr */
+-		uint32_t addr, len;
++		target_addr64_t addr;
++		uint32_t len;
+ 		ERROR_IF_NO_TARGET();
+-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
++		if (read_hex64(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
+ 			if (len > GDB_PACKET_BUFFER_SIZE / 2U) {
+ 				gdb_put_packet_error(2U);
+ 				break;
+ 			}
+-			DEBUG_GDB("m packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
++			DEBUG_GDB("m packet: addr = %" PRIx64 ", len = %" PRIx32 "\n", addr, len);
+ 			char *mem = gdb_packet_buffer() + GDB_PACKET_BUFFER_SIZE / 2U;
+-			if (target_mem32_read(cur_target, mem, addr, len))
++			if (target_mem64_read(cur_target, mem, addr, len))
+ 				gdb_put_packet_error(1U);
+ 			else
+ 				gdb_put_packet_hex(mem, len);
+@@ -171,18 +172,18 @@
+ 		break;
+ 	}
+ 	case 'M': { /* 'M addr,len:XX': Write len bytes to addr */
+-		uint32_t addr = 0;
++		target_addr64_t addr = 0;
+ 		uint32_t len = 0;
+ 		ERROR_IF_NO_TARGET();
+-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
++		if (read_hex64(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
+ 			if (len > (packet->size - (size_t)(rest - packet->data)) / 2U) {
+ 				gdb_put_packet_error(2U);
+ 				break;
+ 			}
+-			DEBUG_GDB("M packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
++			DEBUG_GDB("M packet: addr = %" PRIx64 ", len = %" PRIx32 "\n", addr, len);
+ 			char *mem = gdb_packet_buffer();
+ 			unhexify(mem, rest, len);
+-			if (target_mem32_write(cur_target, addr, mem, len))
++			if (target_mem64_write(cur_target, addr, mem, len))
+ 				gdb_put_packet_error(1U);
+ 			else
+ 				gdb_put_packet_ok();
+@@ -356,16 +357,16 @@
+ 		break;
+ 
+ 	case 'X': { /* 'X addr,len:XX': Write binary data to addr */
+-		target_addr32_t addr;
++		target_addr64_t addr;
+ 		uint32_t len;
+ 		ERROR_IF_NO_TARGET();
+-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
++		if (read_hex64(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
+ 			if (len > (packet->size - (size_t)(rest - packet->data))) {
+ 				gdb_put_packet_error(2U);
+ 				break;
+ 			}
+-			DEBUG_GDB("X packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
+-			if (target_mem32_write(cur_target, addr, rest, len))
++			DEBUG_GDB("X packet: addr = %" PRIx64 ", len = %" PRIx32 "\n", addr, len);
++			if (target_mem64_write(cur_target, addr, rest, len))
+ 				gdb_put_packet_error(1U);
+ 			else
+ 				gdb_put_packet_ok();
+@@ -916,10 +917,10 @@
+ {
+ 	uint32_t type;
+ 	uint32_t len;
+-	uint32_t addr;
++	target_addr64_t addr;
+ 	const char *rest = NULL;
+ 
+-	if (read_dec32(packet->data + 1U, &rest, &type, ',') && read_hex32(rest, &rest, &addr, ',') &&
++	if (read_dec32(packet->data + 1U, &rest, &type, ',') && read_hex64(rest, &rest, &addr, ',') &&
+ 		read_dec32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
+ 		int ret = 0;
+ 		if (packet->data[0] == 'Z')
+diff --git a/main/target.h b/main/target.h
+--- a/main/target.h
++++ b/main/target.h
+@@ -124,8 +124,8 @@
+ 	TARGET_WATCH_ACCESS,
+ } target_breakwatch_e;
+ 
+-int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_addr_t addr, size_t len);
+-int target_breakwatch_clear(target_s *target, target_breakwatch_e type, target_addr_t addr, size_t len);
++int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_addr64_t addr, size_t len);
++int target_breakwatch_clear(target_s *target, target_breakwatch_e type, target_addr64_t addr, size_t len);
+ 
+ /* Command interpreter */
+ void target_command_help(target_s *target);
+diff --git a/main/target/target.c b/main/target/target.c
+--- a/main/target/target.c
++++ b/main/target/target.c
+@@ -560,7 +560,7 @@
+ }
+ 
+ /* Break-/watchpoint functions */
+-int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_addr_t addr, size_t len)
++int target_breakwatch_set(target_s *target, target_breakwatch_e type, target_addr64_t addr, size_t len)
+ {
+ 	breakwatch_s bw = {
+ 		.type = type,
+@@ -589,7 +589,7 @@
+ 	return ret;
+ }
+ 
+-int target_breakwatch_clear(target_s *target, target_breakwatch_e type, target_addr_t addr, size_t len)
++int target_breakwatch_clear(target_s *target, target_breakwatch_e type, target_addr64_t addr, size_t len)
+ {
+ 	breakwatch_s *bwp = NULL;
+ 	breakwatch_s *bw;

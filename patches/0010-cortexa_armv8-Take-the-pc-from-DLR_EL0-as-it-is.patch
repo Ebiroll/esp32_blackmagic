@@ -1,0 +1,28 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Take the pc from DLR_EL0 as it is
+
+On entry to Debug state DLR_EL0 holds the preferred restart address: the
+address of the breakpointed instruction, or of the next instruction after
+a halt request or a step. The driver subtracted 4, so GDB showed the
+instruction before a breakpoint, and since the same value is written back
+on resume, the core executed that previous instruction a second time
+after every halt (harmless for "mov x29, sp", fatal for a pre-indexed
+store or an add to a register).
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -1014,8 +1014,11 @@
+ 	cortexa_armv8_core_reg_read64(target, 32U, &priv->core_regs.pc);
+ 	cortexa_armv8_core_reg_read64(target, 33U, &priv->core_regs.spsr);
+ 
+-	/* Adjust PC as it is given by the DLR register */
+-	priv->core_regs.pc -= 0x4;
++	/*
++	 * DLR_EL0 holds the preferred restart address: the breakpointed instruction, or the next one after a halt
++	 * request or a step (DDI0487K §H2.4). It is the pc as it is, nothing to subtract: with "pc -= 4" GDB showed
++	 * the instruction before a breakpoint, and on resume that instruction ran a second time.
++	 */
+ }
+ 
+ static void cortexa_armv8_regs_save(target_s *const target)

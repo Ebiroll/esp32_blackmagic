@@ -5,4 +5,9 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
-build
+buildbuild/
+sdkconfig
+sdkconfig.old
+sdkconfig.esp32*
+dependencies.lock
+.pio/

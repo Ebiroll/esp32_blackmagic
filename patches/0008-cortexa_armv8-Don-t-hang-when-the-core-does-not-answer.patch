@@ -1,0 +1,144 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Don't hang when the core does not answer
+
+The loops waiting for EDSCR.ITE (instruction done) and for the DCC
+(RX_FULL/TX_FULL) had no time limit. When the core was not halted, or an
+instruction never completed, the probe spun there forever: no other GDB
+packet was handled and no new connection was accepted. Give each wait
+250 ms, then flag an ITR error so the caller fails the operation.
+
+Also clear breakpoint slots 0..n-1 on attach and detach, not 0..n.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -734,7 +734,7 @@
+ 
+ 	/* Clear any stale breakpoints */
+ 	priv->base.breakpoints_mask = 0U;
+-	for (size_t i = 0; i <= priv->base.breakpoints_available; ++i) {
++	for (size_t i = 0; i < priv->base.breakpoints_available; ++i) {
+ 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i), 0U);
+ 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i) + 4U, 0U);
+ 		cortex_dbg_write32(target, CORTEXA_DBG_BCR_EL1(i), 0U);
+@@ -756,7 +756,7 @@
+ 	const cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 
+ 	/* Clear any set breakpoints */
+-	for (size_t i = 0; i <= priv->base.breakpoints_available; ++i) {
++	for (size_t i = 0; i < priv->base.breakpoints_available; ++i) {
+ 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i), 0U);
+ 		cortex_dbg_write32(target, CORTEXA_DBG_BVR_EL1(i) + 4U, 0U);
+ 		cortex_dbg_write32(target, CORTEXA_DBG_BCR_EL1(i), 0U);
+@@ -793,22 +793,45 @@
+ 	return !(priv->edscr & CORTEXA_DBG_EDSCR_ERR);
+ }
+ 
++/*
++ * Wait until the EDSCR bits in mask are all set (set == true) or all clear. Gives up after 250 ms, when the
++ * core is not halted or no longer answers: the loops this replaces spun forever then, and the probe hung.
++ * A wait for ITE also ends when the instruction failed (EDSCR.ERR), which the caller checks.
++ */
++static bool cortexa_armv8_edscr_wait(target_s *const target, const uint32_t mask, const bool set)
++{
++	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
++	platform_timeout_s timeout;
++	platform_timeout_set(&timeout, 250);
++	while (((priv->edscr & mask) == mask) != set) {
++		if (mask == CORTEXA_DBG_EDSCR_ITE && (priv->edscr & CORTEXA_DBG_EDSCR_ERR))
++			return true;
++		if (platform_timeout_is_expired(&timeout)) {
++			DEBUG_ERROR("%s: timeout, EDSCR = 0x%08" PRIx32 " waiting for 0x%08" PRIx32 " %s\n", __func__, priv->edscr,
++				mask, set ? "set" : "clear");
++			priv->core_status |= CORTEXA_CORE_STATUS_ITR_ERR;
++			return false;
++		}
++		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	}
++	return true;
++}
++
+ static void cortexa_armv8_dcc_write64(target_s *const target, const uint64_t value)
+ {
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 
+ 	/* Poll for empty data */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL)
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, false))
++		return;
+ 
+ 	/* In case of 64-bit, we need to read RX and then TX (yes, that's not a typo here) */
+ 	cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, value & UINT32_MAX);
+ 	cortex_dbg_write32(target, CORTEXA_DBG_DTRTX_EL0, value >> 32U);
+ 
+ 	/* Poll for the data to become ready in the DCC */
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, true);
+ }
+ 
+ static void cortexa_armv8_dcc_write32(target_s *const target, const uint32_t value)
+@@ -817,14 +840,13 @@
+ 
+ 	/* Poll for empty data */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL)
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, false))
++		return;
+ 
+ 	cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, value);
+ 
+ 	/* Poll for the data to become ready in the DCC */
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_RX_FULL, true);
+ }
+ 
+ static void cortexa_armv8_dcc_read64(target_s *target, uint64_t *const value)
+@@ -832,8 +854,10 @@
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 
+ 	/* In case of no data, we wait */
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_TX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_TX_FULL, true)) {
++		*value = 0;
++		return;
++	}
+ 
+ 	/* In case of 64-bit, we need to read TX and then RX (yes, that's not a typo here) */
+ 	const uint32_t low = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
+@@ -848,8 +872,10 @@
+ 
+ 	/* In case of no data, we wait */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_TX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_TX_FULL, true)) {
++		*value = 0;
++		return;
++	}
+ 
+ 	*value = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
+ }
+@@ -859,13 +885,13 @@
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDITR, insn);
+ 
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_ITE))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_ITE, true))
++		return false;
+ 
+ 	/* Poll for the operation to be complete */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_ITE))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	if (!cortexa_armv8_edscr_wait(target, CORTEXA_DBG_EDSCR_ITE, true))
++		return false;
+ 
+ 	/* Check possible execution failures */
+ 	return cortexa_armv8_check_itr_err(target);

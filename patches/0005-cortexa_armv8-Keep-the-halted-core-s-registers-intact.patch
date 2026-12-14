@@ -1,0 +1,102 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] cortexa_armv8: Keep the halted core's registers intact
+
+Three problems that corrupted the target when debugging an AArch64 core:
+
+* A64_ADD_IMM_INSN encoded the 32-bit ADD, so "mov x0, sp" dropped the
+  top half of sp, and writing it back on resume left the core with a
+  truncated stack pointer (a kernel at 0xffffff80... then faults).
+* halt_poll() saved the registers every time it saw the core halted. It
+  runs again while the core stays halted (attach after a scan, memory
+  access); x0/x1 then hold scratch values, which were saved and later
+  restored into the program. Save once per halt.
+* The CTI probe halts each core to identify it and left it halted, so a
+  scan stopped the target. Resume it at the end of the probe.
+* The CTI probe only accepted a halt "on request". A core already halted
+  at a hardware breakpoint left by an earlier session (GDB gone while the
+  core ran, so the z1 never arrived) was rejected and got no register
+  access. Accept any halt, and disable all hardware breakpoints and
+  watchpoints when probing, as a new probe knows of none.
+---
+diff --git a/main/target/cortexa_armv8.c b/main/target/cortexa_armv8.c
+--- a/main/target/cortexa_armv8.c
++++ b/main/target/cortexa_armv8.c
+@@ -181,6 +181,7 @@
+ 
+ #define CORTEXA_CORE_STATUS_ITR_ERR           (1U << 0U)
+ #define CORTEXA_CORE_STATUS_FAULT_CACHE_VALID (1U << 1U)
++#define CORTEXA_CORE_STATUS_REGS_SAVED        (1U << 2U) /* core_regs holds the halted core's registers */
+ 
+ /*
+  * Instruction encodings for the system registers
+@@ -190,7 +191,7 @@
+  */
+ #define A64_MRS_INSN                       0xd5300000U
+ #define A64_MSR_INSN                       0xd5100000U
+-#define A64_ADD_IMM_INSN                   0x11000000U
++#define A64_ADD_IMM_INSN                   0x91000000U /* ADD (immediate), 64-bit: sp is 64 bits */
+ #define A64_MRS(Xt, systemreg)             (A64_MRS_INSN | ((systemreg) << 5U) | (Xt))
+ #define A64_MSR(systemreg, Xt)             (A64_MSR_INSN | ((systemreg) << 5U) | (Xt))
+ #define A64_ADD_IMM(sp, Rd, Rn, imm12, sh) (A64_ADD_IMM_INSN | ((sh) << 22U) | ((imm12) << 10U) | ((Rn) << 5U) | ((Rd)))
+@@ -461,7 +462,11 @@
+ 	target_halt_reason_e reason = TARGET_HALT_RUNNING;
+ 	while (!platform_timeout_is_expired(&timeout) && reason == TARGET_HALT_RUNNING)
+ 		reason = target_halt_poll(target, NULL);
+-	if (reason != TARGET_HALT_REQUEST) {
++	/*
++	 * Any halt will do: a core can already be halted for another reason, e.g. at a hardware breakpoint left
++	 * behind by a debug session that ended while the core was running.
++	 */
++	if (reason == TARGET_HALT_RUNNING || reason == TARGET_HALT_ERROR) {
+ 		DEBUG_ERROR("Failed to halt the core, reason: %d\n", reason);
+ 		return false;
+ 	}
+@@ -480,6 +485,12 @@
+ 	DEBUG_TARGET("%s %s core has %u breakpoint and %u watchpoint units available\n", target->driver, target->core,
+ 		priv->base.breakpoints_available, priv->base.watchpoints_available);
+ 
++	/* A new probe knows of no breakpoints: disable any left in the core by an earlier session */
++	for (uint8_t i = 0; i < priv->base.breakpoints_available; ++i)
++		cortex_dbg_write32(target, CORTEXA_DBG_BCR_EL1(i), 0U);
++	for (uint8_t i = 0; i < priv->base.watchpoints_available; ++i)
++		cortex_dbg_write32(target, CORTEXA_DBG_WCR_EL1(i), 0U);
++
+ 	/* XXX: Detect optional features */
+ 
+ 	target->attach = cortexa_armv8_attach;
+@@ -502,6 +513,9 @@
+ 
+ 	target_check_error(target);
+ 
++	/* The probe halted the core to identify it: let it run again, a scan should not stop the target */
++	target_halt_resume(target, false);
++
+ 	return true;
+ }
+ 
+@@ -566,8 +580,15 @@
+ 	priv->edscr |= CORTEXA_DBG_EDSCR_HALTING_DBG_ENABLE;
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
+ 
+-	/* Save the target core's registers as debugging operations clobber them */
+-	cortexa_armv8_regs_save(target);
++	/*
++	 * Save the target core's registers as debugging operations clobber them. Only once per halt: halt_poll() is
++	 * called again while the core stays halted (attach after a scan, memory access), and by then x0 and x1 hold
++	 * our scratch values, which would be saved and later restored into the program.
++	 */
++	if (!(priv->core_status & CORTEXA_CORE_STATUS_REGS_SAVED)) {
++		cortexa_armv8_regs_save(target);
++		priv->core_status |= CORTEXA_CORE_STATUS_REGS_SAVED;
++	}
+ 
+ 	target_halt_reason_e reason = TARGET_HALT_FAULT;
+ 	/* Determine why we halted exactly from the Method Of Entry bits */
+@@ -633,6 +654,7 @@
+ 
+ 	/* Restore the core's registers so the running program doesn't know we've been in there */
+ 	cortexa_armv8_regs_restore(target);
++	priv->core_status &= (uint8_t)~CORTEXA_CORE_STATUS_REGS_SAVED;
+ 
+ 	/* First ensure that halting events are enabled */
+ 	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);

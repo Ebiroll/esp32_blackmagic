@@ -3,7 +3,7 @@
  *
  * Copyright (C) 2019  Black Sphere Technologies Ltd.
  * Written by Dave Marples <dave@marples.net>
- * Copyright (C) 2022-2023 1BitSquared <info@1bitsquared.com>
+ * Copyright (C) 2022-2024 1BitSquared <info@1bitsquared.com>
  * Modified by Rachel Mant <git@dragonmux.network>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -23,10 +23,11 @@
 #ifndef REMOTE_H
 #define REMOTE_H
 
-#include <inttypes.h>
+#include <stddef.h>
 #include "general.h"
+#include "gdb_packet.h"
 
-#define REMOTE_HL_VERSION 3
+#define REMOTE_HL_VERSION 4
 
 /*
  * Commands to remote end, and responses
@@ -76,6 +77,7 @@
 #define REMOTE_UINT16 '%', '0', '4', 'x'
 #define REMOTE_UINT24 '%', '0', '6', 'x'
 #define REMOTE_UINT32 '%', '0', '8', 'x'
+#define REMOTE_UINT64 '%', '0', '1', '6', 'x'
 
 /* Generic protocol elements */
 #define REMOTE_GEN_PACKET 'G'
@@ -100,7 +102,6 @@
 #define REMOTE_VOLTAGE       'V'
 #define REMOTE_NRST_SET      'Z'
 #define REMOTE_NRST_GET      'z'
-#define REMOTE_ADD_JTAG_DEV  'J'
 
 #define REMOTE_START_STR                                                            \
 	(char[])                                                                        \
@@ -219,91 +220,244 @@
 	}
 
 /* High-level protocol elements */
-#define REMOTE_HL_PACKET 'H'
-#define REMOTE_HL_CHECK  'C'
+#define REMOTE_HL_PACKET       'H'
+#define REMOTE_HL_CHECK        'C'
+#define REMOTE_HL_ACCEL        'A'
+#define REMOTE_HL_ADD_JTAG_DEV 'J'
+#define REMOTE_HL_ARCHS        'a'
+#define REMOTE_HL_FAMILIES     'F'
 
 #define REMOTE_HL_CHECK_STR                                          \
 	(char[])                                                         \
 	{                                                                \
 		REMOTE_SOM, REMOTE_HL_PACKET, REMOTE_HL_CHECK, REMOTE_EOM, 0 \
 	}
-#define REMOTE_JTAG_ADD_DEV_STR                                                            \
-	(char[])                                                                               \
-	{                                                                                      \
-		REMOTE_SOM, REMOTE_HL_PACKET, REMOTE_ADD_JTAG_DEV, REMOTE_UINT8, /* index */       \
-			REMOTE_UINT8,                                                /* dr_prescan */  \
-			REMOTE_UINT8,                                                /* dr_postscan */ \
-			REMOTE_UINT8,                                                /* ir_len */      \
-			REMOTE_UINT8,                                                /* ir_prescan */  \
-			REMOTE_UINT8,                                                /* ir_postscan */ \
-			REMOTE_UINT32,                                               /* current_ir */  \
-			REMOTE_EOM, 0                                                                  \
+#define REMOTE_HL_ACCEL_STR                                          \
+	(char[])                                                         \
+	{                                                                \
+		REMOTE_SOM, REMOTE_HL_PACKET, REMOTE_HL_ACCEL, REMOTE_EOM, 0 \
+	}
+#define REMOTE_JTAG_ADD_DEV_STR                                                               \
+	(char[])                                                                                  \
+	{                                                                                         \
+		REMOTE_SOM, REMOTE_HL_PACKET, REMOTE_HL_ADD_JTAG_DEV, REMOTE_UINT8, /* index */       \
+			REMOTE_UINT8,                                                   /* dr_prescan */  \
+			REMOTE_UINT8,                                                   /* dr_postscan */ \
+			REMOTE_UINT8,                                                   /* ir_len */      \
+			REMOTE_UINT8,                                                   /* ir_prescan */  \
+			REMOTE_UINT8,                                                   /* ir_postscan */ \
+			REMOTE_UINT32,                                                  /* current_ir */  \
+			REMOTE_EOM, 0                                                                     \
+	}
+#define REMOTE_HL_ARCHS_STR                                          \
+	(char[])                                                         \
+	{                                                                \
+		REMOTE_SOM, REMOTE_HL_PACKET, REMOTE_HL_ARCHS, REMOTE_EOM, 0 \
+	}
+#define REMOTE_HL_FAMILIES_STR                                          \
+	(char[])                                                            \
+	{                                                                   \
+		REMOTE_SOM, REMOTE_HL_PACKET, REMOTE_HL_FAMILIES, REMOTE_EOM, 0 \
 	}
 
-/* ADIv5 protocol elements */
-#define REMOTE_ADIv5_PACKET     'A'
+/* Remote protocol enabled acceleration bit values */
+#define REMOTE_ACCEL_ADIV5     (1U << 0U)
+#define REMOTE_ACCEL_CORTEX_AR (1U << 1U)
+#define REMOTE_ACCEL_RISCV     (1U << 2U)
+#define REMOTE_ACCEL_ADIV6     (1U << 3U)
+
+/* Remote protocol enabled architecture support bit values */
+#define REMOTE_ARCH_CORTEXM  (1U << 0U)
+#define REMOTE_ARCH_CORTEXAR (1U << 1U)
+#define REMOTE_ARCH_RISCV32  (1U << 2U)
+#define REMOTE_ARCH_RISCV64  (1U << 3U)
+
+/* Remote protocol enabled families support bit values */
+#define REMOTE_FAMILY_AT32        (1U << 0U)
+#define REMOTE_FAMILY_APOLLO3     (1U << 1U)
+#define REMOTE_FAMILY_CH32        (1U << 2U)
+#define REMOTE_FAMILY_CH579       (1U << 3U)
+#define REMOTE_FAMILY_EFM         (1U << 4U)
+#define REMOTE_FAMILY_GD32        (1U << 5U)
+#define REMOTE_FAMILY_HC32        (1U << 6U)
+#define REMOTE_FAMILY_LPC         (1U << 7U)
+#define REMOTE_FAMILY_MM32        (1U << 8U)
+#define REMOTE_FAMILY_NRF         (1U << 9U)
+#define REMOTE_FAMILY_NXP_KINETIS (1U << 10U)
+#define REMOTE_FAMILY_PUYA        (1U << 11U)
+#define REMOTE_FAMILY_RENESAS_RA  (1U << 12U)
+#define REMOTE_FAMILY_RENESAS_RZ  (1U << 13U)
+#define REMOTE_FAMILY_RP          (1U << 14U)
+#define REMOTE_FAMILY_SAM         (1U << 15U)
+#define REMOTE_FAMILY_STM32       (1U << 16U)
+#define REMOTE_FAMILY_TI          (1U << 17U)
+#define REMOTE_FAMILY_XILINX      (1U << 18U)
+#define REMOTE_FAMILY_NXP_IMXRT   (1U << 19U)
+
+/*
+ * The project reserves all unused bit values in both the architectures and families bitmasks
+ * for future use for officially supported target architectures and target families. If you are
+ * building target support that will live out-of-tree from the official BMD repo, DO NOT add
+ * your target's family to these definitions. If you are planning to PR the support then you may
+ * reserve a new bit if your PR introduces a new family (exisiting families such as STM32 do not
+ * need new bits as they are already covered). We will co-ordinate with you in making sure the bit
+ * is unique when going through the PR'ing process.
+ */
+#define REMOTE_JTAG_ENSURE_IDLE 'I'
+
+/* ADIv5 accleration protocol elements */
+#define REMOTE_ADIV5_PACKET     'A'
 #define REMOTE_DP_READ          'd'
 #define REMOTE_AP_READ          'a'
 #define REMOTE_AP_WRITE         'A'
-#define REMOTE_ADIv5_RAW_ACCESS 'R'
+#define REMOTE_ADIV5_RAW_ACCESS 'R'
 #define REMOTE_MEM_READ         'm'
 #define REMOTE_MEM_WRITE        'M'
+#define REMOTE_DP_VERSION       'V'
+#define REMOTE_DP_TARGETSEL     'T'
 
-#define REMOTE_ADIv5_DEV_INDEX REMOTE_UINT8
-#define REMOTE_ADIv5_AP_SEL    REMOTE_UINT8
-#define REMOTE_ADIv5_ADDR16    REMOTE_UINT16
-#define REMOTE_ADIv5_ADDR32    REMOTE_UINT32
-#define REMOTE_ADIv5_DATA      REMOTE_UINT32
-#define REMOTE_ADIv5_CSW       REMOTE_UINT32
-#define REMOTE_ADIv5_ALIGNMENT REMOTE_UINT8
-#define REMOTE_ADIv5_COUNT     REMOTE_UINT32
+#define REMOTE_ADIV5_DEV_INDEX  REMOTE_UINT8
+#define REMOTE_ADIV5_AP_SEL     REMOTE_UINT8
+#define REMOTE_ADIV5_ADDR16     REMOTE_UINT16
+#define REMOTE_ADIV5_ADDR64     REMOTE_UINT64
+#define REMOTE_ADIV5_DATA       REMOTE_UINT32
+#define REMOTE_ADIV5_CSW        REMOTE_UINT32
+#define REMOTE_ADIV5_ALIGNMENT  REMOTE_UINT8
+#define REMOTE_ADIV5_COUNT      REMOTE_UINT32
+#define REMOTE_ADIV5_DP_VERSION REMOTE_UINT8
 
-#define REMOTE_DP_READ_STR                                                                                      \
+#define REMOTE_ADIV5_APnDP 0x0100U
+
+#define REMOTE_ADIV5_DP_READ_STR                                                                                \
 	(char[])                                                                                                    \
 	{                                                                                                           \
-		REMOTE_SOM, REMOTE_ADIv5_PACKET, REMOTE_DP_READ, REMOTE_ADIv5_DEV_INDEX, 'f', 'f', REMOTE_ADIv5_ADDR16, \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_DP_READ, REMOTE_ADIV5_DEV_INDEX, 'f', 'f', REMOTE_ADIV5_ADDR16, \
 			REMOTE_EOM, 0                                                                                       \
 	}
-#define REMOTE_AP_READ_STR                                                                            \
+#define REMOTE_ADIV5_AP_READ_STR                                                                      \
 	(char[])                                                                                          \
 	{                                                                                                 \
-		REMOTE_SOM, REMOTE_ADIv5_PACKET, REMOTE_AP_READ, REMOTE_ADIv5_DEV_INDEX, REMOTE_ADIv5_AP_SEL, \
-			REMOTE_ADIv5_ADDR16, REMOTE_EOM, 0                                                        \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_AP_READ, REMOTE_ADIV5_DEV_INDEX, REMOTE_ADIV5_AP_SEL, \
+			REMOTE_ADIV5_ADDR16, REMOTE_EOM, 0                                                        \
 	}
-#define REMOTE_AP_WRITE_STR                                                                            \
+#define REMOTE_ADIV5_AP_WRITE_STR                                                                      \
 	(char[])                                                                                           \
 	{                                                                                                  \
-		REMOTE_SOM, REMOTE_ADIv5_PACKET, REMOTE_AP_WRITE, REMOTE_ADIv5_DEV_INDEX, REMOTE_ADIv5_AP_SEL, \
-			REMOTE_ADIv5_ADDR16, REMOTE_ADIv5_DATA, REMOTE_EOM, 0                                      \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_AP_WRITE, REMOTE_ADIV5_DEV_INDEX, REMOTE_ADIV5_AP_SEL, \
+			REMOTE_ADIV5_ADDR16, REMOTE_ADIV5_DATA, REMOTE_EOM, 0                                      \
 	}
-#define REMOTE_ADIv5_RAW_ACCESS_STR                                                                            \
+#define REMOTE_ADIV5_RAW_ACCESS_STR                                                                            \
 	(char[])                                                                                                   \
 	{                                                                                                          \
-		REMOTE_SOM, REMOTE_ADIv5_PACKET, REMOTE_ADIv5_RAW_ACCESS, REMOTE_ADIv5_DEV_INDEX, REMOTE_ADIv5_AP_SEL, \
-			REMOTE_ADIv5_ADDR16, REMOTE_ADIv5_DATA, REMOTE_EOM, 0                                              \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_ADIV5_RAW_ACCESS, REMOTE_ADIV5_DEV_INDEX, REMOTE_ADIV5_AP_SEL, \
+			REMOTE_ADIV5_ADDR16, REMOTE_ADIV5_DATA, REMOTE_EOM, 0                                              \
 	}
-#define REMOTE_ADIv5_MEM_READ_STR                                                                      \
+#define REMOTE_ADIV5_MEM_READ_STR                                                                      \
 	(char[])                                                                                           \
 	{                                                                                                  \
-		REMOTE_SOM, REMOTE_ADIv5_PACKET, REMOTE_MEM_READ, REMOTE_ADIv5_DEV_INDEX, REMOTE_ADIv5_AP_SEL, \
-			REMOTE_ADIv5_CSW, REMOTE_ADIv5_ADDR32, REMOTE_ADIv5_COUNT, REMOTE_EOM, 0                   \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_MEM_READ, REMOTE_ADIV5_DEV_INDEX, REMOTE_ADIV5_AP_SEL, \
+			REMOTE_ADIV5_CSW, REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_COUNT, REMOTE_EOM, 0                   \
 	}
-/*
- * 3 leader bytes + 2 bytes for dev index + 2 bytes for AP select + 8 for CSW + 8 for the address
- * and 8 for the count and one trailer gives 32U
- */
-#define REMOTE_ADIv5_MEM_READ_LENGTH 32U
-#define REMOTE_ADIv5_MEM_WRITE_STR                                                                      \
+/* 2 leader bytes and one trailer byte gives 3 bytes response overhead */
+#define REMOTE_ADIV5_MEM_READ_LENGTH 3U
+#define REMOTE_ADIV5_MEM_WRITE_STR                                                                      \
 	(char[])                                                                                            \
 	{                                                                                                   \
-		REMOTE_SOM, REMOTE_ADIv5_PACKET, REMOTE_MEM_WRITE, REMOTE_ADIv5_DEV_INDEX, REMOTE_ADIv5_AP_SEL, \
-			REMOTE_ADIv5_CSW, REMOTE_ADIv5_ALIGNMENT, REMOTE_ADIv5_ADDR32, REMOTE_ADIv5_COUNT, 0        \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_MEM_WRITE, REMOTE_ADIV5_DEV_INDEX, REMOTE_ADIV5_AP_SEL, \
+			REMOTE_ADIV5_CSW, REMOTE_ADIV5_ALIGNMENT, REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_COUNT, 0        \
 	}
 /*
  * 3 leader bytes + 2 bytes for dev index + 2 bytes for AP select + 8 for CSW + 2 for the alignment +
- * 8 for the address and 8 for the count and one trailer gives 34U
+ * 16 for the address and 8 for the count and one trailer gives 42 bytes request overhead
  */
-#define REMOTE_ADIv5_MEM_WRITE_LENGTH 34U
+#define REMOTE_ADIV5_MEM_WRITE_LENGTH 42U
+#define REMOTE_DP_VERSION_STR                                                                      \
+	(char[])                                                                                       \
+	{                                                                                              \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_DP_VERSION, REMOTE_ADIV5_DP_VERSION, REMOTE_EOM, 0 \
+	}
+#define REMOTE_DP_TARGETSEL_STR                                                                \
+	(char[])                                                                                   \
+	{                                                                                          \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_DP_TARGETSEL, REMOTE_ADIV5_DATA, REMOTE_EOM, 0 \
+	}
+
+/* ADIv6 acceleration protocol elements */
+#define REMOTE_ADIV6_PACKET '6'
+
+#define REMOTE_ADIV6_AP_READ_STR                                                                      \
+	(char[])                                                                                          \
+	{                                                                                                 \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_ADIV6_PACKET, REMOTE_AP_READ, REMOTE_ADIV5_DEV_INDEX, \
+			REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_ADDR16, REMOTE_EOM, 0                                   \
+	}
+#define REMOTE_ADIV6_AP_WRITE_STR                                                                      \
+	(char[])                                                                                           \
+	{                                                                                                  \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_ADIV6_PACKET, REMOTE_AP_WRITE, REMOTE_ADIV5_DEV_INDEX, \
+			REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_ADDR16, REMOTE_ADIV5_DATA, REMOTE_EOM, 0                 \
+	}
+#define REMOTE_ADIV6_MEM_READ_STR                                                                         \
+	(char[])                                                                                              \
+	{                                                                                                     \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_ADIV6_PACKET, REMOTE_MEM_READ, REMOTE_ADIV5_DEV_INDEX,    \
+			REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_CSW, REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_COUNT, REMOTE_EOM, 0 \
+	}
+/* 2 leader bytes and one trailer byte gives 3 bytes response overhead */
+#define REMOTE_ADIV6_MEM_READ_LENGTH 3U
+#define REMOTE_ADIV6_MEM_WRITE_STR                                                                                    \
+	(char[])                                                                                                          \
+	{                                                                                                                 \
+		REMOTE_SOM, REMOTE_ADIV5_PACKET, REMOTE_ADIV6_PACKET, REMOTE_MEM_WRITE, REMOTE_ADIV5_DEV_INDEX,               \
+			REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_CSW, REMOTE_ADIV5_ALIGNMENT, REMOTE_ADIV5_ADDR64, REMOTE_ADIV5_COUNT, 0 \
+	}
+/*
+ * 3 leader bytes + 2 bytes for dev index + 16 bytes for the DP resource bus AP base address + 8 for CSW +
+ * 2 for the alignment + 16 for the address and 8 for the count and one trailer gives 57 bytes request overhead
+ */
+#define REMOTE_ADIV6_MEM_WRITE_LENGTH 57U
+
+/* RISC-V acceleration protocol elements */
+#define REMOTE_RISCV_PACKET    'R'
+#define REMOTE_RISCV_PROTOCOLS 'P'
+#define REMOTE_RISCV_DMI_READ  'd'
+#define REMOTE_RISCV_DMI_WRITE 'D'
+
+#define REMOTE_RISCV_PROTOCOL    '%', 'c'
+#define REMOTE_RISCV_DEV_INDEX   REMOTE_UINT8
+#define REMOTE_RISCV_IDLE_CYCLES REMOTE_UINT8
+#define REMOTE_RISCV_ADDR_WIDTH  REMOTE_UINT8
+#define REMOTE_RISCV_ADDR32      REMOTE_UINT32
+#define REMOTE_RISCV_DATA        REMOTE_UINT32
+
+/* Supported RISC-V DTM protocols */
+#define REMOTE_RISCV_JTAG 'J'
+
+#define REMOTE_RISCV_PROTOCOLS_STR                                             \
+	(char[])                                                                   \
+	{                                                                          \
+		REMOTE_SOM, REMOTE_RISCV_PACKET, REMOTE_RISCV_PROTOCOLS, REMOTE_EOM, 0 \
+	}
+#define REMOTE_RISCV_INIT_STR                                                              \
+	(char[])                                                                               \
+	{                                                                                      \
+		REMOTE_SOM, REMOTE_RISCV_PACKET, REMOTE_INIT, REMOTE_RISCV_PROTOCOL, REMOTE_EOM, 0 \
+	}
+#define REMOTE_RISCV_DMI_READ_STR                                                                                 \
+	(char[])                                                                                                      \
+	{                                                                                                             \
+		REMOTE_SOM, REMOTE_RISCV_PACKET, REMOTE_RISCV_DMI_READ, REMOTE_RISCV_DEV_INDEX, REMOTE_RISCV_IDLE_CYCLES, \
+			REMOTE_RISCV_ADDR_WIDTH, REMOTE_RISCV_ADDR32, REMOTE_EOM, 0                                           \
+	}
+#define REMOTE_RISCV_DMI_WRITE_STR                                                                                 \
+	(char[])                                                                                                       \
+	{                                                                                                              \
+		REMOTE_SOM, REMOTE_RISCV_PACKET, REMOTE_RISCV_DMI_WRITE, REMOTE_RISCV_DEV_INDEX, REMOTE_RISCV_IDLE_CYCLES, \
+			REMOTE_RISCV_ADDR_WIDTH, REMOTE_RISCV_ADDR32, REMOTE_RISCV_DATA, REMOTE_EOM, 0                         \
+	}
+
+/* Remote protocol enabled RISC-V protocols bit values */
+#define REMOTE_RISCV_PROTOCOL_JTAG (1U << 0U)
 
 /* SPI protocol elements */
 #define REMOTE_SPI_PACKET      's'
@@ -360,7 +514,6 @@
 			REMOTE_UINT24, REMOTE_EOM, 0                                                                  \
 	}
 
-uint64_t remote_hex_string_to_num(uint32_t limit, const char *str);
-void remote_packet_process(unsigned int i, char *packet);
+void remote_packet_process(gdb_packet_s *packet);
 
 #endif /* REMOTE_H */

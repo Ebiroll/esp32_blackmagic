@@ -4,6 +4,8 @@
  * Copyright (C) 2011 Mike Smith <drziplok@me.com>
  * Copyright (C) 2016 Gareth McMullin <gareth@blacksphere.co.nz>
  * Copyright (C) 2016 David Lawrence <dlaw@markforged.com>
+ * Copyright (C) 2022-2025 1BitSquared <info@1bitsquared.com>
+ * Modified by Rachel Mant <git@dragonmux.network>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,6 +21,18 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+/*
+ * This file implements support for LPC15xx series devices, providing
+ * memory maps and Flash programming routines.
+ *
+ * References and details about the IAP variant used here:
+ * LPC15xx 32-bit ARM Cortex-M3 microcontroller, Product data sheet, Rev. 1.1
+ *   https://www.nxp.com/docs/en/data-sheet/LPC15XX.pdf
+ * and (behind their login wall):
+ * UM10736 - LPC15xx User manual, Rev. 1.2
+ *   https://www.nxp.com/webapp/Download?colCode=UM10736&location=null
+ */
+
 #include <string.h>
 #include "general.h"
 #include "target.h"
@@ -26,74 +40,73 @@
 #include "cortexm.h"
 #include "lpc_common.h"
 
-#define IAP_PGM_CHUNKSIZE 512U /* Should fit in RAM on any device */
+#define LPC15xx_SRAM_SIZE_MIN 1024U
+#define LPC15xx_SRAM_IAP_SIZE 32U /* IAP routines use 32 bytes at top of ram */
 
-#define MIN_RAM_SIZE               1024U
-#define RAM_USAGE_FOR_IAP_ROUTINES 32U /* IAP routines use 32 bytes at top of ram */
+#define LPC15xx_IAP_ENTRYPOINT_LOCATION 0x03000205U
+#define LPC15xx_IAP_RAM_BASE            0x02000000U
 
-#define IAP_ENTRYPOINT 0x03000205U
-#define IAP_RAM_BASE   0x02000000U
+#define LPC15xx_IAP_PGM_CHUNKSIZE 512U /* Should fit in RAM on any device */
 
-#define LPC15XX_DEVICE_ID 0x400743f8U
+#define LPC15xx_SYSCON_BASE       0x4007400U
+#define LPC15xx_SYSCON_DEVICE_ID0 (LPC15xx_SYSCON_BASE + 0x3f8U)
 
-static bool lpc15xx_read_uid(target_s *target, int argc, const char *argv[])
+/* Taken from Device ID0 register in §3.6.51 of UM10736 rev 1.2, pg73 */
+#define ID_LPC1517 0x00001517U
+#define ID_LPC1518 0x00001518U
+#define ID_LPC1519 0x00001519U
+#define ID_LPC1547 0x00001547U
+#define ID_LPC1548 0x00001548U
+#define ID_LPC1549 0x00001549U
+
+static void lpc15xx_add_flash(target_s *const target, const uint32_t addr, const size_t len, const size_t erasesize)
 {
-	(void)argc;
-	(void)argv;
-	struct lpc_flash *flash = (struct lpc_flash *)target->flash;
-	iap_result_s result = {0};
-	if (lpc_iap_call(flash, &result, IAP_CMD_READUID))
-		return false;
-	uint8_t uid[16U] = {0};
-	memcpy(&uid, result.values, sizeof(uid));
-	tc_printf(target, "UID: 0x");
-	for (uint32_t i = 0; i < sizeof(uid); ++i)
-		tc_printf(target, "%02x", uid[i]);
-	tc_printf(target, "\n");
-	return true;
+	struct lpc_flash *flash = lpc_add_flash(target, addr, len, LPC15xx_IAP_PGM_CHUNKSIZE);
+	flash->target_flash.blocksize = erasesize;
+	flash->target_flash.write = lpc_flash_write_magic_vect;
 }
 
-const command_s lpc15xx_cmd_list[] = {
-	{"readuid", lpc15xx_read_uid, "Read out the 16-byte UID."},
-	{NULL, NULL, NULL},
-};
-
-static void lpc15xx_add_flash(target_s *target, uint32_t addr, size_t len, size_t erasesize)
+bool lpc15xx_probe(target_s *const target)
 {
-	struct lpc_flash *flash = lpc_add_flash(target, addr, len, IAP_PGM_CHUNKSIZE);
-	flash->f.blocksize = erasesize;
-	flash->f.write = lpc_flash_write_magic_vect;
-	flash->iap_entry = IAP_ENTRYPOINT;
-	flash->iap_ram = IAP_RAM_BASE;
-	flash->iap_msp = IAP_RAM_BASE + MIN_RAM_SIZE - RAM_USAGE_FOR_IAP_ROUTINES;
-}
-
-bool lpc15xx_probe(target_s *t)
-{
-	/* read the device ID register */
-	const uint32_t device_id = target_mem_read32(t, LPC15XX_DEVICE_ID);
+	/* Read the device ID register */
+	const uint32_t device_id = target_mem32_read32(target, LPC15xx_SYSCON_DEVICE_ID0);
 
 	uint32_t ram_size = 0;
 	switch (device_id) {
-	case 0x00001549U:
-	case 0x00001519U:
+	case ID_LPC1549:
+	case ID_LPC1519:
 		ram_size = 0x9000U;
 		break;
-	case 0x00001548U:
-	case 0x00001518U:
+	case ID_LPC1548:
+	case ID_LPC1518:
 		ram_size = 0x5000U;
 		break;
-	case 0x00001547U:
-	case 0x00001517U:
+	case ID_LPC1547:
+	case ID_LPC1517:
 		ram_size = 0x3000U;
 		break;
 	default:
 		return false;
 	}
 
-	t->driver = "LPC15xx";
-	target_add_ram(t, 0x02000000, ram_size);
-	lpc15xx_add_flash(t, 0x00000000, 0x40000, 0x1000);
-	target_add_commands(t, lpc15xx_cmd_list, "LPC15xx");
+	/* Allocate the private structure needed for lpc_iap_call() to work */
+	lpc_priv_s *const priv = calloc(1, sizeof(*priv));
+	if (!priv) { /* calloc failed: heap exhaustion */
+		DEBUG_ERROR("calloc: failed in %s\n", __func__);
+		return false;
+	}
+	target->target_storage = priv;
+
+	/* Set the structure up for this target */
+	priv->iap_params = lpc_iap_params;
+	priv->iap_entry = LPC15xx_IAP_ENTRYPOINT_LOCATION;
+	priv->iap_ram = LPC15xx_IAP_RAM_BASE;
+	priv->iap_msp = LPC15xx_IAP_RAM_BASE + LPC15xx_SRAM_SIZE_MIN - LPC15xx_SRAM_IAP_SIZE;
+
+	/* Register Flash and RAM maps + target-specific commands */
+	target->driver = "LPC15xx";
+	target_add_ram32(target, 0x02000000, ram_size);
+	lpc15xx_add_flash(target, 0x00000000, 0x40000, 0x1000);
+	lpc_add_commands(target);
 	return true;
 }
