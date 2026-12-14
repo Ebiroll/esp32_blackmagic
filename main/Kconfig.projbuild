@@ -151,7 +151,8 @@ config BMP_UART_BRIDGE_PORT
 	default 2346
 
 config BMP_UART_BRIDGE_BAUD
-	int "UART bridge baud rate"
+	int "Default UART bridge baud rate"
+	range 1200 4000000
 	default 115200
 
 config BMP_UART_BRIDGE_TX_PIN

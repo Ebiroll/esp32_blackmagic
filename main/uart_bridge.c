@@ -35,6 +35,8 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "nvs.h"
 #include "lwip/sockets.h"
 #include "soc/soc_caps.h"
 
@@ -55,6 +57,70 @@
 
 static const char *TAG = "uart_bridge";
 
+/* The GDB task changes the rate. Serialize with bridge ownership and TX,
+ * since another service may own the same UART between connections. */
+static SemaphoreHandle_t bridge_lock;
+static bool bridge_active;
+static uint32_t selected_baud = CONFIG_BMP_UART_BRIDGE_BAUD;
+
+static bool valid_baud(uint32_t baud)
+{
+	return baud >= 1200 && baud <= 4000000;
+}
+
+static void load_baud(void)
+{
+	nvs_handle_t handle;
+	if (nvs_open("uart_bridge", NVS_READONLY, &handle) != ESP_OK)
+		return;
+	uint32_t baud;
+	if (nvs_get_u32(handle, "baud", &baud) == ESP_OK && valid_baud(baud))
+		selected_baud = baud;
+	nvs_close(handle);
+}
+
+uint32_t uart_bridge_baud(void)
+{
+	xSemaphoreTake(bridge_lock, portMAX_DELAY);
+	const uint32_t baud = selected_baud;
+	xSemaphoreGive(bridge_lock);
+	return baud;
+}
+
+esp_err_t uart_bridge_set_baud(uint32_t baud)
+{
+	if (!valid_baud(baud))
+		return ESP_ERR_INVALID_ARG;
+
+	xSemaphoreTake(bridge_lock, portMAX_DELAY);
+	if (baud == selected_baud) {
+		xSemaphoreGive(bridge_lock);
+		return ESP_OK;
+	}
+
+	nvs_handle_t handle;
+	esp_err_t err = nvs_open("uart_bridge", NVS_READWRITE, &handle);
+	if (err == ESP_OK) {
+		if (bridge_active) {
+			err = uart_wait_tx_done(BRIDGE_UART, pdMS_TO_TICKS(2000));
+			if (err == ESP_OK)
+				err = uart_set_baudrate(BRIDGE_UART, baud);
+		}
+		if (err == ESP_OK) {
+			err = nvs_set_u32(handle, "baud", baud);
+			if (err == ESP_OK)
+				err = nvs_commit(handle);
+			if (err == ESP_OK)
+				selected_baud = baud;
+			else if (bridge_active)
+				ESP_ERROR_CHECK_WITHOUT_ABORT(uart_set_baudrate(BRIDGE_UART, selected_baud));
+		}
+		nvs_close(handle);
+	}
+	xSemaphoreGive(bridge_lock);
+	return err;
+}
+
 static bool send_all(const int sock, const void *const data, const size_t len)
 {
 	size_t sent = 0;
@@ -73,7 +139,7 @@ static bool bridge_uart_open(void)
 		return false;
 
 	const uart_config_t config = {
-		.baud_rate = CONFIG_BMP_UART_BRIDGE_BAUD,
+		.baud_rate = (int)selected_baud,
 		.data_bits = UART_DATA_8_BITS,
 		.parity = UART_PARITY_DISABLE,
 		.stop_bits = UART_STOP_BITS_1,
@@ -111,7 +177,9 @@ static void bridge_serve_client(const int sock)
 			const ssize_t length = recv(sock, buffer, sizeof(buffer), 0);
 			if (length <= 0)
 				return;
+			xSemaphoreTake(bridge_lock, portMAX_DELAY);
 			uart_write_bytes(BRIDGE_UART, buffer, (size_t)length);
+			xSemaphoreGive(bridge_lock);
 		}
 	}
 }
@@ -140,7 +208,7 @@ static void uart_bridge_task(void *const params)
 		return;
 	}
 	ESP_LOGI(TAG, "UART%d (TX GPIO%d, RX GPIO%d, %d baud) on TCP port %d", BRIDGE_UART,
-		CONFIG_BMP_UART_BRIDGE_TX_PIN, CONFIG_BMP_UART_BRIDGE_RX_PIN, CONFIG_BMP_UART_BRIDGE_BAUD,
+		CONFIG_BMP_UART_BRIDGE_TX_PIN, CONFIG_BMP_UART_BRIDGE_RX_PIN, (int)uart_bridge_baud(),
 		CONFIG_BMP_UART_BRIDGE_PORT);
 
 	while (true) {
@@ -167,7 +235,10 @@ static void uart_bridge_task(void *const params)
 		char addr_str[16];
 		inet_ntoa_r(remote.sin_addr, addr_str, sizeof(addr_str));
 
-		if (!bridge_uart_open()) {
+		xSemaphoreTake(bridge_lock, portMAX_DELAY);
+		bridge_active = bridge_uart_open();
+		xSemaphoreGive(bridge_lock);
+		if (!bridge_active) {
 			static const char busy[] = "UART is in use (SWO or uart_scan), try again when it is free\r\n";
 			ESP_LOGW(TAG, "Refused %s, UART%d is in use", addr_str, BRIDGE_UART);
 			send_all(sock, busy, sizeof(busy) - 1U);
@@ -179,12 +250,18 @@ static void uart_bridge_task(void *const params)
 		bridge_serve_client(sock);
 		ESP_LOGI(TAG, "Client %s disconnected", addr_str);
 		close(sock);
+		xSemaphoreTake(bridge_lock, portMAX_DELAY);
+		bridge_active = false;
 		uart_driver_delete(BRIDGE_UART);
+		xSemaphoreGive(bridge_lock);
 	}
 }
 
 void uart_bridge_start(void)
 {
+	bridge_lock = xSemaphoreCreateMutex();
+	ESP_ERROR_CHECK(bridge_lock ? ESP_OK : ESP_ERR_NO_MEM);
+	load_baud();
 	xTaskCreate(uart_bridge_task, "uart_bridge", 4096, NULL, 10, NULL);
 }
 

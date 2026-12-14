@@ -25,6 +25,9 @@
 #include "gdb_packet.h"
 #include "target_internal.h"
 #include "serialno.h"
+#include "uart_bridge.h"
+#include <stdlib.h>
+#include <string.h>
 
 #include "driver/gpio.h"
 #include "esp_mac.h"
@@ -45,9 +48,36 @@ void send_to_uart(int argc, const char **argv);
 static bool cmd_uart_scan(target_s *target, int argc, const char **argv);
 static bool cmd_uart_send(target_s *target, int argc, const char **argv);
 
+#if CONFIG_BMP_UART_BRIDGE
+static bool cmd_uart_baud(target_s *target, int argc, const char **argv)
+{
+	(void)target;
+	if (argc == 2 && !strcmp(argv[1], "list")) {
+		gdb_out("Common rates: 1200 2400 4800 9600 19200 38400 57600 115000 115200\n"
+		        "230400 460800 500000 921600 1000000 1500000 2000000 3000000 4000000\n");
+	} else if (argc != 1) {
+		if (argc != 2 || !argv[1][0] || argv[1][strspn(argv[1], "0123456789")]) {
+			gdb_out("Usage: monitor uart_baud [list|1200..4000000]\n");
+			return false;
+		}
+		const unsigned long baud = strtoul(argv[1], NULL, 10);
+		const esp_err_t err = baud > UINT32_MAX ? ESP_ERR_INVALID_ARG : uart_bridge_set_baud((uint32_t)baud);
+		if (err != ESP_OK) {
+			gdb_outf("Cannot set or save UART baud rate: %s\n", esp_err_to_name(err));
+			return false;
+		}
+	}
+	gdb_outf("UART bridge: %lu baud\n", (unsigned long)uart_bridge_baud());
+	return true;
+}
+#endif
+
 const command_s platform_cmd_list[] = {
 	{"uart_scan", cmd_uart_scan, "STM32 scan of the UART boot loader on the SWO pin, target must be in boot mode"},
 	{"uart_send", cmd_uart_send, "Send bytes on the SWO dummy TX pin"},
+#if CONFIG_BMP_UART_BRIDGE
+	{"uart_baud", cmd_uart_baud, "Show or save UART bridge baud rate: [list|rate]"},
+#endif
 	{NULL, NULL, NULL},
 };
 

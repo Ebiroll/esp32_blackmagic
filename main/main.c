@@ -119,8 +119,8 @@ void app_main(void)
 	wifi_wait_connected();
 
 	platform_init();
-	xTaskCreate(&gdb_application_thread, "gdb_thread", 4 * 4096, NULL, 17, NULL);
 	uart_bridge_start();
+	xTaskCreate(&gdb_application_thread, "gdb_thread", 4 * 4096, NULL, 17, NULL);
 
 	char ip[16] = "192.168.4.1";
 	wifi_get_ip(ip, sizeof(ip));

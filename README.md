@@ -298,7 +298,7 @@ network `blackmagic`, password `sesam1234`, probe at 192.168.4.1).
 # UART bridge
 
 When WiFi is up, a TCP server on port 2346 passes data straight through to and from a UART at
-115200 baud, e.g. the target's serial console:
+115200 baud by default, e.g. the target's serial console:
 ```
 nc <probe-ip> 2346
 ```
@@ -307,7 +307,22 @@ nc <probe-ip> 2346
 | ESP32-C3 | UART1 | GPIO0             | GPIO1               |
 | ESP32-S3 | UART2 | GPIO17            | GPIO18              |
 
-Port, baud rate and pins are in menuconfig. The ESP32-C3 has only two UARTs, so the bridge
+Use GDB on the probe's debug port (default 2345) to change the bridge speed.
+Pause serial traffic while switching. The TCP client can stay connected.
+
+```gdb
+monitor uart_baud list
+monitor uart_baud 115000
+monitor uart_baud
+monitor uart_baud 115200
+```
+
+The second command selects 115000 for the ROCK5. With no argument the command
+shows the current selection. The last command restores 115200. Any decimal
+rate from 1200 through 4000000 is accepted, subject to UART clock precision.
+The probe saves changes in NVS and restores them on boot.
+
+Port, initial baud rate and pins are in menuconfig. The ESP32-C3 has only two UARTs, so the bridge
 shares UART1 with SWO and `uart_scan`: it takes the UART while a client is connected. If SWO
 or `uart_scan` is using it, the client gets a "UART is in use" message.
 
