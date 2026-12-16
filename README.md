@@ -1,6 +1,6 @@
 # Blackmagic Probe for ARM running on esp32 hardware
 
-Based on the ESP8266 black magic port, only provides SWD ARM Cortex-M Debug Interface
+Based on the ESP8266 Black Magic port, with SWD and JTAG support.
 
 It provides a wifi based, debug probe for ARM i.e. ST32L1 cortex processors
 https://github.com/markrages/blackmagic/tree/a1d5386ce43189f0ac23300bea9b4d9f26869ffb/src/platforms/esp8266
@@ -105,6 +105,89 @@ with Linux): `pip install esptool` and
 `esptool.py --chip esp32c3 write_flash 0x0 blackmagic-esp32c3-devkitc-02-merged.bin`.
 
 # Pins
+
+## ESP-WROVER-KIT with ESP-WROOM-32
+
+Build with `pio run -e esp32-wrover-kit`. Add `-t upload -t monitor` to flash and
+open the console on `/dev/ttyUSB1` at 115200 baud. The environment assumes 4 MB
+flash and uses the classic ESP32 without PSRAM.
+
+Connect the external target to the GPIO labels on the main I/O header
+([JP1 on v4.1](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32/esp-wrover-kit/user_guide.html#main-i-o-connector-jp1)).
+Use 3.3 V logic and a common ground. Leave the camera and microSD slot empty.
+Keep the UART jumpers installed. For an existing build, check the pin values in
+menuconfig because a saved sdkconfig overrides the new defaults.
+
+| Target signal | Probe pin | FT2232 channel via JTAG jumper |
+|---|---|---|
+| SWCLK / TCK | GPIO13 | ADBUS0 |
+| TDI | GPIO12 | ADBUS1 |
+| TDO | GPIO15 | ADBUS2 |
+| SWDIO / TMS | GPIO14 | ADBUS3 |
+| SWO (NRZ UART) | GPIO34 | |
+| nRESET (sense only) | GPIO35 | |
+| GND | GND | |
+
+Leave GPIO23 (UART1 TX) unconnected for trace. If the target shares TDO and SWO,
+use GPIO15 for JTAG or GPIO34 for SWD with trace.
+
+At startup the WROVER-KIT preset releases the probe, UART bridge and RGB LED
+pins with internal pulls disabled. The probe initializes its debug outputs
+after Wi-Fi connects. Brownout protection stays enabled.
+
+For normal JTAG debugging, disconnect the FT2232 JTAG jumpers, wire the four
+signals in the table to the matching target pins and run `monitor jtag_scan`.
+JTAG uses the same clock limit as SWD. The JTAG protocol code is unchanged.
+The hardware tests below covered SWD only.
+
+### Capturing SWD in PulseView
+
+For SWD capture, link only TCK and TMS on the JTAG jumper block (JP8 on v3).
+Keep FTDI channel A input-only and close OpenOCD before linking the pins.
+Leave TDI disconnected for SWD. A high level on GPIO12 during reset can
+select 1.8 V flash power and prevent boot. Start a 1 MS/s capture in PulseView,
+run `monitor swd_scan` and zoom to the clock burst on ADBUS0. The WROVER-KIT preset
+starts with a 100 kHz clock limit. Use a faster sampling rate for faster clocks.
+
+Use `monitor frequency` to query the SWD/JTAG limit, or set it with
+`monitor frequency 100k`, `monitor frequency 500000` or `monitor frequency 1M`.
+The limit lasts until reboot. Each half-period rounds up to whole CPU cycles.
+GPIO writes, interrupts and other work reduce the actual frequency. The
+reported value is the configured ceiling. Requests below 10 kHz are clamped
+to 10 kHz and zero leaves the setting unchanged.
+
+With a 160 MHz ESP-WROOM-32 and an nRF52832 target, `monitor swd_scan`,
+`attach 1` and a read of the part ID succeeded at limits of 100 kHz,
+500 kHz and 1 MHz. PulseView at 1 MS/s showed the following SWCLK timings
+within uninterrupted bursts.
+
+| Configured limit | Measured period | Measured SWCLK |
+|---|---|---|
+| 50 kHz | 22 µs (one cycle) | 45.5 kHz |
+| 50 kHz | ~215 µs (ten cycles) | 46.5 kHz |
+| 100 kHz | 12 µs (one cycle) | 83.3 kHz |
+
+For a better estimate, place the cursors ten full periods apart, from one
+rising edge to the eleventh. PulseView shows the reciprocal of the whole
+interval, so multiply its 4.65 kHz reading by ten to get 46.5 kHz.
+
+During activation, the sigrok SWD decoder may show `W APc` followed by
+`ERROR` before the next `LINERESET`. Parts of the JTAG-to-dormant sequence
+(`0x33bbbbba`) resemble SWD requests. The probe sends another line reset
+as part of SWD activation. Check the subsequent IDCODE read and scan result.
+On the nRF52832 the probe read DPIDR `0x2ba01477` and found the Cortex-M4
+and Nordic access port. Investigate errors that persist after activation.
+
+### Testing the FT2232 capture pins
+
+To check the capture path without a target, disconnect target TDI and TDO
+and leave the microSD slot empty. With FTDI A in input-only mode, link TDI
+and TDO on JP8 after boot. Start capturing and run `monitor test_pins` in GDB.
+Expect about 2 seconds of square waves on GPIO12 (ADBUS1, 10 Hz) and GPIO15
+(ADBUS2, 5 Hz). The test temporarily drives TDO, then restores it to input.
+Remove the TDI link before reset. This test leaves SWCLK and SWDIO alone.
+
+## ESP32-C3
 
 Set in menuconfig, "Black Magic Probe" -> "Board" and "Debug pins". Presets:
 

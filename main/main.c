@@ -105,8 +105,32 @@ static void gdb_application_thread(void *pvParameters)
 	}
 }
 
+#if CONFIG_BMP_BOARD_WROVER_KIT
+static void release_startup_pins(void)
+{
+	/* Boot straps have been sampled. Release the RGB LED (0/2/4) and probe
+	 * pins, including the native JTAG pins, while leaving UART0 and flash alone. */
+	gpio_config_t idle = {
+		.pin_bit_mask = BIT64(0) | BIT64(2) | BIT64(4) | BIT64(SWDIO_PIN) | BIT64(SWCLK_PIN) |
+			BIT64(TDI_PIN) | BIT64(TDO_PIN) | BIT64(SWO_PIN) | BIT64(SWO_DUMMY_TX_PIN) | BIT64(NRST_PIN),
+		.mode = GPIO_MODE_INPUT,
+		.pull_up_en = GPIO_PULLUP_DISABLE,
+		.pull_down_en = GPIO_PULLDOWN_DISABLE,
+		.intr_type = GPIO_INTR_DISABLE,
+	};
+#if CONFIG_BMP_UART_BRIDGE
+	idle.pin_bit_mask |= BIT64(CONFIG_BMP_UART_BRIDGE_TX_PIN) | BIT64(CONFIG_BMP_UART_BRIDGE_RX_PIN);
+#endif
+	ESP_ERROR_CHECK(gpio_config(&idle));
+	ESP_LOGI(TAG, "Probe and RGB pins floating before Wi-Fi startup");
+}
+#endif
+
 void app_main(void)
 {
+#if CONFIG_BMP_BOARD_WROVER_KIT
+	release_startup_pins();
+#endif
 	esp_err_t ret = nvs_flash_init();
 	if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 		ESP_ERROR_CHECK(nvs_flash_erase());

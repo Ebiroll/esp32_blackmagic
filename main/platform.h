@@ -85,10 +85,15 @@ const char *platform_wifi_state(int argc, const char **argv);
 /* The UART driver needs a TX pin as well */
 #define SWO_DUMMY_TX_PIN CONFIG_BMP_PIN_SWO_DUMMY_TX
 
+/* TCK and SWCLK share a pin. Hold each level for at least half a period. */
+void platform_clock_wait(void);
+
 #define gpio_set_val(port, pin, value) \
 	do {                               \
 		(void)(port);                  \
 		gpio_set_level(pin, value);    \
+		if ((pin) == SWCLK_PIN)        \
+			platform_clock_wait();     \
 	} while (0)
 
 #define gpio_set(port, pin)   gpio_set_val(port, pin, 1)

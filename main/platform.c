@@ -28,13 +28,23 @@
 
 #include "driver/gpio.h"
 #include "esp_mac.h"
+#include "esp_cpu.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #define GPIO_OUTPUT_PIN_SEL ((1ULL << SWCLK_PIN) | (1ULL << SWDIO_PIN))
 
+/* The ESP32 GPIO clock writes handle timing instead of the TAP loop delay. */
 uint32_t target_clk_divider = 0;
+static uint32_t clock_half_cycles;
+
+void platform_clock_wait(void)
+{
+	const uint32_t start = esp_cpu_get_cycle_count();
+	while ((uint32_t)(esp_cpu_get_cycle_count() - start) < clock_half_cycles)
+		continue;
+}
 
 char serial_no[DFU_SERIAL_LENGTH];
 
@@ -45,7 +55,41 @@ void send_to_uart(int argc, const char **argv);
 static bool cmd_uart_scan(target_s *target, int argc, const char **argv);
 static bool cmd_uart_send(target_s *target, int argc, const char **argv);
 
+#if CONFIG_BMP_BOARD_WROVER_KIT && TDI_PIN == 12 && TDO_PIN == 15
+#include "soc/gpio_reg.h"
+#include "soc/soc.h"
+
+static bool cmd_test_pins(target_s *target, int argc, const char **argv)
+{
+	(void)target;
+	(void)argv;
+	if (argc != 1) {
+		gdb_out("Usage: monitor test_pins (disconnect target TDI and TDO first)\n");
+		return false;
+	}
+
+	/* Read the output latch because GPIO12 normally has its input disabled. */
+	const uint32_t saved = REG_READ(GPIO_OUT_REG);
+	gdb_out("GPIO12 / ADBUS1: 20 pulses, GPIO15 / ADBUS2: 10 pulses over 2 seconds\n");
+	gpio_set_level(TDO_PIN, 0);
+	gpio_set_direction(TDO_PIN, GPIO_MODE_OUTPUT);
+	for (unsigned phase = 0; phase < 40; ++phase) {
+		gpio_set_level(TDI_PIN, !(phase & 1U));
+		gpio_set_level(TDO_PIN, !(phase & 2U));
+		platform_delay(50);
+	}
+	gpio_set_direction(TDO_PIN, GPIO_MODE_INPUT);
+	gpio_set_level(TDO_PIN, (saved >> TDO_PIN) & 1U);
+	gpio_set_level(TDI_PIN, (saved >> TDI_PIN) & 1U);
+	gdb_out("Pin test complete. TDO restored to input.\n");
+	return true;
+}
+#endif
+
 const command_s platform_cmd_list[] = {
+#if CONFIG_BMP_BOARD_WROVER_KIT && TDI_PIN == 12 && TDO_PIN == 15
+	{"test_pins", cmd_test_pins, "Toggle GPIO12 and GPIO15 for 2 s. Disconnect target TDI and TDO first"},
+#endif
 	{"uart_scan", cmd_uart_scan, "STM32 scan of the UART boot loader on the SWO pin, target must be in boot mode"},
 	{"uart_send", cmd_uart_send, "Send bytes on the SWO dummy TX pin"},
 	{NULL, NULL, NULL},
@@ -110,6 +154,9 @@ static void pins_init(void)
 
 void platform_init(void)
 {
+#if CONFIG_BMP_BOARD_WROVER_KIT
+	platform_max_frequency_set(100000U);
+#endif
 	read_serial_number();
 	pins_init();
 }
@@ -157,12 +204,20 @@ void platform_target_clk_output_enable(bool enable)
 
 void platform_max_frequency_set(const uint32_t frequency)
 {
-	(void)frequency;
+	/* Leave the current limit unchanged for zero (including invalid input).
+	 * Bound very slow requests to keep a scan responsive. */
+	if (!frequency)
+		return;
+	const uint32_t hz = frequency < 10000U ? 10000U : frequency;
+	const uint32_t half_cpu = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 500000U;
+	clock_half_cycles = 1U + (half_cpu - 1U) / hz;
 }
 
 uint32_t platform_max_frequency_get(void)
 {
-	return FREQ_FIXED;
+	if (!clock_half_cycles)
+		return FREQ_FIXED;
+	return CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 500000U / clock_half_cycles;
 }
 
 /* There is no SPI Flash programming interface on this probe */
